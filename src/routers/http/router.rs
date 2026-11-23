@@ -3098,7 +3098,9 @@ mod tests {
             worker_startup_check_interval_secs: 1,
             intra_node_data_parallel_size: 1,
             api_key: None,
-            client: crate::lingjing_forward::observe_client(Client::builder().no_proxy())
+            client: crate::lingjing_forward::observe_client(
+                Client::builder().no_proxy().connect_timeout(Duration::from_millis(500)),
+            )
                 .build()
                 .unwrap(),
             retry_config: RetryConfig::default(),
@@ -4179,8 +4181,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn chat_connect_refusal_tries_one_different_worker() {
-        // Bound but not listening: deterministic refusal without recycling the port.
+    async fn chat_pre_send_connect_failure_tries_one_different_worker() {
+        // Keep the target port bound. Depending on the OS it refuses the handshake
+        // or stays silent until the fixture client's connect budget expires.
         let refused = tokio::net::TcpSocket::new_v4().unwrap();
         refused.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let first = format!("http://{}", refused.local_addr().unwrap());
