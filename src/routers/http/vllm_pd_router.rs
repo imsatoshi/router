@@ -643,7 +643,8 @@ impl VllmPDRouter {
 
     /// Generate vLLM-specific request ID with prefill/decode addressing
     fn generate_vllm_request_id(prefill_addr: &str, decode_addr: &str) -> String {
-        let uuid = Uuid::new_v4().to_string().replace('-', "");
+        let uuid = Uuid::new_v4().simple().to_string();
+        crate::lingjing_request_log::pd(prefill_addr, decode_addr, &uuid);
         format!(
             "___prefill_addr_{}___decode_addr_{}_{}",
             prefill_addr, decode_addr, uuid
@@ -981,6 +982,7 @@ impl VllmPDRouter {
             prefill_http, prefill_zmq, decode_http, decode_zmq, path
         );
 
+        crate::lingjing_request_log::worker(decode_http, self.policy_registry.get_decode_policy().name());
         let request_id = Self::generate_vllm_request_id(prefill_zmq, decode_zmq);
         debug!(
             "Generated vLLM request ID for P2P coordination: {}",
@@ -1440,6 +1442,7 @@ impl VllmPDRouter {
         let prefill_zmq_addr =
             self.get_zmq_address(prefill_worker.base_url(), ServiceType::Prefill);
         let decode_zmq_addr = self.get_zmq_address(decode_worker.base_url(), ServiceType::Decode);
+        crate::lingjing_request_log::worker(decode_worker.url(), self.policy_registry.get_decode_policy().name());
         let request_id = Self::generate_vllm_request_id(&prefill_zmq_addr, &decode_zmq_addr);
 
         debug!("Generated vLLM request ID: {}", request_id);
@@ -1816,6 +1819,7 @@ impl VllmPDRouter {
         let prefill_zmq_addr =
             self.get_zmq_address(prefill_worker.base_url(), ServiceType::Prefill);
         let decode_zmq_addr = self.get_zmq_address(decode_worker.base_url(), ServiceType::Decode);
+        crate::lingjing_request_log::worker(decode_worker.url(), self.policy_registry.get_decode_policy().name());
         let request_id = Self::generate_vllm_request_id(&prefill_zmq_addr, &decode_zmq_addr);
 
         let decode_base_url = decode_worker.base_url().to_string();

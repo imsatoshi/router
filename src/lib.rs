@@ -14,6 +14,7 @@ pub mod lingjing_warmup;
 pub mod lingjing_uncached;
 pub mod metrics;
 pub mod middleware;
+mod lingjing_request_log;
 pub mod otel_http;
 pub mod otel_trace;
 pub mod policies;

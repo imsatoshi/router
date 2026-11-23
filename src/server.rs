@@ -928,6 +928,9 @@ pub fn build_app_with_wasm_middleware(
         app_state.clone(),
         middleware::concurrency_limit_middleware,
     ));
+    let protected_routes = protected_routes.route_layer(axum::middleware::from_fn(
+        crate::lingjing_request_log::log_request,
+    ));
 
     let public_routes = Router::new()
         .route("/liveness", get(liveness))
@@ -978,18 +981,20 @@ pub fn build_app_with_wasm_middleware(
         base_app
     };
 
-    let base_app = base_app
-        .layer(middleware::RequestIdLayer::new(request_id_headers))
-        .layer(create_cors_layer(cors_allowed_origins));
-
-    // Choose fallback based on transparent proxy mode
-    if enable_transparent_proxy {
-        base_app
-            .fallback(transparent_proxy_handler)
-            .with_state(app_state)
+    // Choose fallback before installing the outer request-ID layer, so
+    // transparent proxy requests also get an ID before their completion log.
+    let base_app = if enable_transparent_proxy {
+        use axum::handler::Handler;
+        base_app.fallback(transparent_proxy_handler.layer(axum::middleware::from_fn(
+            crate::lingjing_request_log::log_request,
+        )))
     } else {
-        base_app.fallback(sink_handler).with_state(app_state)
-    }
+        base_app.fallback(sink_handler)
+    };
+    base_app
+        .layer(middleware::RequestIdLayer::new(request_id_headers))
+        .layer(create_cors_layer(cors_allowed_origins))
+        .with_state(app_state)
 }
 
 pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {

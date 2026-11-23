@@ -579,6 +579,7 @@ impl CacheAwarePolicy {
                             self.lingjing_load().is_some_and(|load| load.is_saturated(url));
                         match (saturated, state.cfg.keep_hit) {
                             (false, Mode::On) => {
+                                crate::lingjing_request_log::policy_result("kept_hit");
                                 record_imbalance("kept_hit", url);
                                 kept_match = Some(result);
                             }
@@ -597,6 +598,7 @@ impl CacheAwarePolicy {
                 if would_false_hit {
                     crate::lingjing_warmup::record_session_match("would_false_hit");
                 }
+                crate::lingjing_request_log::policy_result(if placement.moved_hit { "moved_hit" } else { "min_load" });
                 return self.select_worker_min_load(
                     workers,
                     request_text,
@@ -705,15 +707,19 @@ impl CacheAwarePolicy {
             if target.is_some_and(|idx| {
                 self.lingjing_hit_should_move(text, idx, workers, &healthy_indices, body)
             }) {
+                crate::lingjing_request_log::policy_result("moved_hit");
                 pick_new(crate::lingjing_warmup::Placement { moved_hit: true, ..placement })
             } else if target.is_none() && keep_on {
                 // lingjing 0008: the worker is away and nobody else holds this session.
                 crate::lingjing_warmup::record_keep_affinity("new_session", &result.tenant);
+                crate::lingjing_request_log::policy_result("moved_hit");
                 pick_new(placement)
             } else {
+                crate::lingjing_request_log::policy_result("hit");
                 target
             }
         } else {
+            crate::lingjing_request_log::policy_result("new");
             let chosen = pick_new(placement);
             if let Some(state) =
                 warmup.filter(|s| s.cfg.warmup_mode == crate::lingjing_warmup::Mode::Shadow)

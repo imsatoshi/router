@@ -1203,10 +1203,13 @@ impl Router {
             return reject;
         }
 
+        let text = &text;
+        let prepared = &prepared;
         let response = RetryExecutor::execute_response_with_retry(
             &self.retry_config,
             // operation per attempt
-            |_: u32| async {
+            |attempt: u32| async move {
+                crate::lingjing_request_log::begin_attempt(attempt);
                 // Each backend attempt is a fresh scheduling arrival. The
                 // previous ProgramCompletion finishes exactly once before a
                 // retry invokes this closure again.
@@ -1230,7 +1233,7 @@ impl Router {
                     };
                     Some(worker)
                 } else {
-                    self.select_worker_for_model(model_id, Some(&text), headers)
+                    self.select_worker_for_model(model_id, Some(text), headers)
                 };
                 let worker = match selected_worker {
                     Some(w) => w,
@@ -1251,21 +1254,35 @@ impl Router {
                     None => self.policy_registry.get_default_policy(),
                 };
 
+                if program_completion.is_some() {
+                    crate::lingjing_request_log::policy_result("program_target");
+                }
+                crate::lingjing_request_log::worker(worker.url(), policy.name());
+
                 // The reservation travels with the request and releases itself however the
                 // attempt ends (including this future being dropped on client disconnect).
                 let load = if policy.name() == "cache_aware" || program_completion.is_some() {
                     let mut load = LoadReservation::acquire(worker.clone());
-                    load.uncached = crate::lingjing_uncached::charge_selected(&text, worker.url(), headers);
+                    load.uncached = crate::lingjing_uncached::charge_selected(text, worker.url(), headers);
                     Some(load)
                 } else {
                     None
                 };
 
+                // Keep the first attempt and the routing headers unchanged.
+                // Only the worker-facing request ID changes on an HTTP retry.
+                let retry_headers = headers.filter(|_| attempt > 0).and_then(|headers| {
+                    let original = headers.get("x-request-id")?.to_str().ok()?;
+                    let id = axum::http::HeaderValue::from_str(&format!("{original}-r{attempt}")).ok()?;
+                    let mut headers = headers.clone();
+                    headers.insert("x-request-id", id);
+                    Some(headers)
+                });
                 let response = self
                     .send_typed_request(
                         typed_req,
                         TypedDispatch {
-                            headers,
+                            headers: retry_headers.as_ref().or(headers),
                             route,
                             worker_url: worker.url(),
                             is_stream,
@@ -1336,6 +1353,7 @@ impl Router {
 
         let mut last_response: Option<Response> = None;
         for worker_url in worker_urls {
+            crate::lingjing_request_log::worker(&worker_url, "fanout");
             let base = self.worker_base_url(&worker_url);
 
             let url = format!("{}/{}", base, endpoint);
@@ -2663,6 +2681,10 @@ impl RouterTrait for Router {
             )
                 .into_response();
         };
+        if program_completion.is_some() {
+            crate::lingjing_request_log::policy_result("program_target");
+        }
+        crate::lingjing_request_log::worker(worker.url(), policy.name());
         let url = worker.endpoint_url(path);
 
         // Match the typed path's load accounting so cache-aware imbalance

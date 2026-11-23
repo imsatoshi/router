@@ -12,15 +12,13 @@ pub(crate) const SESSION_HEADER_NAMES: &[&str] = &[
     "x-session-id",
     "x-user-id",
     "x-tenant-id",
-    "x-correlation-id", // per-session — check before per-request
-    "x-request-id",
-    "x-trace-id",
+    "x-correlation-id",
 ];
 
 /// Extract hash key with priority: HTTP headers > body fields > request content hash
 ///
 /// Priority order:
-/// 1. HTTP Headers: x-session-id, x-user-id, x-tenant-id, x-correlation-id, x-request-id, x-trace-id
+/// 1. HTTP Headers: x-session-id, x-user-id, x-tenant-id, x-correlation-id
 /// 2. Body: session_params.session_id (nested)
 /// 3. Body: user field (OpenAI format)
 /// 4. Body: session_id (legacy)
@@ -475,5 +473,15 @@ mod tests {
     fn test_find_field_start_missing() {
         let text = r#"{"other": "value"}"#;
         assert_eq!(find_field_start(text, "field"), None);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn per_request_headers_do_not_change_routing_key() {
+    let body = Some(r#"{"user":"same-user"}"#);
+    for name in ["x-request-id", "x-trace-id"] {
+        let headers = RequestHeaders::from([(name.to_string(), "unique-request".to_string())]);
+        assert_eq!(extract_hash_key(body, Some(&headers)), extract_hash_key(body, None), "{name}");
     }
 }
