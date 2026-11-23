@@ -1067,7 +1067,7 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
         client_builder = client_builder
             .pool_idle_timeout(Some(Duration::from_secs(config.pool_idle_timeout_secs)));
     }
-    let client = client_builder
+    let client = crate::lingjing_forward::observe_client(client_builder)
         .build()
         .expect("Failed to create HTTP client");
     println!("DEBUG: HTTP client created");

@@ -4,6 +4,7 @@ use crate::core::{
     is_retryable_status, BasicWorker, CircuitBreakerConfig, DPAwareWorker, HealthConfig,
     RetryExecutor, Worker, WorkerRegistry, WorkerType,
 };
+use crate::lingjing_forward::Forward;
 use crate::metrics::RouterMetrics;
 use crate::otel_http::{self, ClientRequestOptions};
 use crate::policies::{LoadBalancingPolicy, PolicyRegistry};
@@ -185,7 +186,19 @@ struct TypedDispatch<'a> {
     is_stream: bool,
     load: Option<LoadReservation>,
     prepared: Option<crate::backend::PreparedChat>,
+    attempt: u32,
+    timeout: Option<Duration>,
 }
+
+// Internal response metadata consumed before returning to Axum.
+#[derive(Clone, Copy)]
+enum TransportFailure {
+    BeforeSend,
+    DeliveryUnknown,
+}
+
+#[derive(Clone)]
+struct SkipRetry;
 
 /// Regular router that uses injected load balancing policies
 #[derive(Debug)]
@@ -199,6 +212,8 @@ pub struct Router {
     intra_node_data_parallel_size: usize,
     api_key: Option<String>,
     retry_config: RetryConfig,
+    request_timeout: Duration,
+    connect_failover: bool,
     circuit_breaker_config: CircuitBreakerConfig,
     health_config: HealthConfig,
     frontend: crate::backend::EngineFrontend,
@@ -415,6 +430,8 @@ impl Router {
             intra_node_data_parallel_size: ctx.router_config.intra_node_data_parallel_size,
             api_key: ctx.router_config.api_key.clone(),
             retry_config: ctx.router_config.effective_retry_config(),
+            request_timeout: Duration::from_secs(ctx.router_config.request_timeout_secs),
+            connect_failover: !ctx.router_config.disable_retries,
             circuit_breaker_config: core_cb_config,
             health_config,
             frontend,
@@ -1112,6 +1129,7 @@ impl Router {
         model_id: Option<&str>,
         text: Option<&str>,
         headers: Option<&HeaderMap>,
+        exclude: Option<&str>,
     ) -> Option<Arc<dyn Worker>> {
         // Get workers for the specified model (O(1) lookup if model_id is provided)
         let workers = match model_id {
@@ -1120,9 +1138,11 @@ impl Router {
         };
 
         let available: Vec<Arc<dyn Worker>> = workers
-            .iter()
-            .filter(|w| w.is_available())
-            .cloned()
+            .into_iter()
+            .filter(|worker| {
+                worker.is_available()
+                    && exclude.is_none_or(|url| self.worker_base_url(worker.url()) != url)
+            })
             .collect();
         if available.is_empty() {
             return None;
@@ -1137,7 +1157,18 @@ impl Router {
         // Convert headers for policies that need them (e.g., consistent_hash)
         let request_headers = Self::headers_to_request_headers(headers);
 
-        let idx = policy.select_worker_with_headers(&available, text, request_headers.as_ref())?;
+        let idx = policy
+            .select_worker_with_headers(&available, text, request_headers.as_ref())
+            .or_else(|| {
+                // Cache-aware selection can return None when the excluded worker
+                // owns the prefix. Retry placement can use a healthy cold worker.
+                exclude?;
+                available
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, worker)| worker.load())
+                    .map(|(index, _)| index)
+            })?;
         Some(available[idx].clone())
     }
 
@@ -1205,7 +1236,7 @@ impl Router {
 
         let text = &text;
         let prepared = &prepared;
-        let response = RetryExecutor::execute_response_with_retry(
+        let mut response = RetryExecutor::execute_response_with_retry(
             &self.retry_config,
             // operation per attempt
             |attempt: u32| async move {
@@ -1233,9 +1264,9 @@ impl Router {
                     };
                     Some(worker)
                 } else {
-                    self.select_worker_for_model(model_id, Some(text), headers)
+                    self.select_worker_for_model(model_id, Some(text), headers, None)
                 };
-                let worker = match selected_worker {
+                let mut worker = match selected_worker {
                     Some(w) => w,
                     None => {
                         RouterMetrics::record_request_error(route, "no_available_workers");
@@ -1254,58 +1285,93 @@ impl Router {
                     None => self.policy_registry.get_default_policy(),
                 };
 
-                if program_completion.is_some() {
-                    crate::lingjing_request_log::policy_result("program_target");
+                let mut dispatch_attempt = attempt;
+                let mut timeout = None;
+                loop {
+                    if program_completion.is_some() {
+                        crate::lingjing_request_log::policy_result("program_target");
+                    }
+                    crate::lingjing_request_log::worker(worker.url(), policy.name());
+
+                    // The reservation travels with the request and releases itself however the
+                    // attempt ends (including this future being dropped on client disconnect).
+                    let load = if policy.name() == "cache_aware" || program_completion.is_some() {
+                        let mut load = LoadReservation::acquire(worker.clone());
+                        load.uncached = crate::lingjing_uncached::charge_selected(text, worker.url(), headers);
+                        Some(load)
+                    } else {
+                        None
+                    };
+
+                    // Keep the first attempt and the routing headers unchanged.
+                    // Only the worker-facing request ID changes on an HTTP retry.
+                    let retry_headers = headers.filter(|_| dispatch_attempt > 0).and_then(|headers| {
+                        let original = headers.get("x-request-id")?.to_str().ok()?;
+                        let id = HeaderValue::from_str(&format!("{original}-r{dispatch_attempt}")).ok()?;
+                        let mut headers = headers.clone();
+                        headers.insert("x-request-id", id);
+                        Some(headers)
+                    });
+                    let mut response = self
+                        .send_typed_request(
+                            typed_req,
+                            TypedDispatch {
+                                headers: retry_headers.as_ref().or(headers),
+                                route,
+                                worker_url: worker.url(),
+                                is_stream,
+                                load,
+                                prepared: prepared.clone(),
+                                attempt: dispatch_attempt,
+                                timeout,
+                            },
+                            program_completion.clone(),
+                        )
+                        .await;
+
+                    // Client errors (4xx) are not worker failures - only server errors (5xx)
+                    // should count against the circuit breaker.
+                    let status = response.status();
+                    let was_available = worker.is_available();
+                    worker.record_outcome(status.is_success() || status.is_client_error());
+                    if was_available != worker.is_available() {
+                        self.worker_registry.notify_worker_state_change();
+                    }
+
+                    let failure = response.extensions_mut().remove::<TransportFailure>();
+                    if dispatch_attempt != attempt || failure.is_some() {
+                        response.extensions_mut().insert(SkipRetry);
+                    }
+                    if !matches!(failure, Some(TransportFailure::BeforeSend))
+                        || dispatch_attempt != 0
+                        || !self.connect_failover
+                        || program_completion.is_some()
+                    {
+                        break response;
+                    }
+                    let excluded = self.worker_base_url(worker.url());
+                    let remaining = self.request_timeout.saturating_sub(start.elapsed());
+                    if remaining.is_zero() {
+                        break response;
+                    }
+                    let Some(backup) =
+                        self.select_worker_for_model(model_id, Some(text), headers, Some(&excluded))
+                    else {
+                        break response;
+                    };
+                    RouterMetrics::record_retry(route);
+                    dispatch_attempt = 1;
+                    crate::lingjing_request_log::begin_attempt(dispatch_attempt);
+                    crate::lingjing_request_log::policy_result("connect_failover");
+                    timeout = Some(remaining);
+                    worker = backup;
                 }
-                crate::lingjing_request_log::worker(worker.url(), policy.name());
-
-                // The reservation travels with the request and releases itself however the
-                // attempt ends (including this future being dropped on client disconnect).
-                let load = if policy.name() == "cache_aware" || program_completion.is_some() {
-                    let mut load = LoadReservation::acquire(worker.clone());
-                    load.uncached = crate::lingjing_uncached::charge_selected(text, worker.url(), headers);
-                    Some(load)
-                } else {
-                    None
-                };
-
-                // Keep the first attempt and the routing headers unchanged.
-                // Only the worker-facing request ID changes on an HTTP retry.
-                let retry_headers = headers.filter(|_| attempt > 0).and_then(|headers| {
-                    let original = headers.get("x-request-id")?.to_str().ok()?;
-                    let id = axum::http::HeaderValue::from_str(&format!("{original}-r{attempt}")).ok()?;
-                    let mut headers = headers.clone();
-                    headers.insert("x-request-id", id);
-                    Some(headers)
-                });
-                let response = self
-                    .send_typed_request(
-                        typed_req,
-                        TypedDispatch {
-                            headers: retry_headers.as_ref().or(headers),
-                            route,
-                            worker_url: worker.url(),
-                            is_stream,
-                            load,
-                            prepared: prepared.clone(),
-                        },
-                        program_completion.clone(),
-                    )
-                    .await;
-
-                // Client errors (4xx) are not worker failures - only server errors (5xx)
-                // should count against the circuit breaker.
-                let status = response.status();
-                let was_available = worker.is_available();
-                worker.record_outcome(status.is_success() || status.is_client_error());
-                if was_available != worker.is_available() {
-                    self.worker_registry.notify_worker_state_change();
-                }
-
-                response
             },
             // should_retry predicate
-            |res, _attempt| is_retryable_status(res.status()),
+            |res, _attempt| {
+                res.extensions().get::<SkipRetry>().is_none()
+                    && is_retryable_status(res.status())
+            },
             // on_backoff hook
             |delay, attempt| {
                 RouterMetrics::record_retry(route);
@@ -1315,6 +1381,7 @@ impl Router {
             || RouterMetrics::record_retries_exhausted(route),
         )
         .await;
+        response.extensions_mut().remove::<SkipRetry>();
 
         if response.status().is_success() {
             let duration = start.elapsed();
@@ -1467,6 +1534,8 @@ impl Router {
             is_stream,
             load,
             prepared,
+            attempt,
+            timeout,
         } = dispatch;
         if crate::backend::is_grpc_url(worker_url) {
             // gRPC workers are chat-only in this milestone. Reject unsupported
@@ -1502,6 +1571,8 @@ impl Router {
             return response;
         }
 
+        let mut forward = (route == "/v1/chat/completions")
+            .then(|| Forward::new(headers, worker_url, attempt, is_stream));
         let (mut request_builder, extracted_dp_rank, request_url) =
             if self.intra_node_data_parallel_size > 1 {
                 let (worker_url_prefix, dp_rank) = match dp_utils::extract_dp_rank(worker_url) {
@@ -1570,8 +1641,11 @@ impl Router {
         // stage split reports worker header wait and first SSE byte only.
         let stages_on = crate::backend::stages_enabled();
 
+        if let Some(timeout) = timeout {
+            request_builder = request_builder.timeout(timeout);
+        }
         let t_send = Instant::now();
-        let res = match otel_http::send_client_request(
+        let send = otel_http::send_client_request(
             request_builder,
             headers,
             ClientRequestOptions {
@@ -1580,22 +1654,34 @@ impl Router {
                 route: Some(route),
                 request_phase: Some("inference"),
             },
-        )
-        .await
-        {
+        );
+        let result = match forward.as_mut() {
+            Some(forward) => forward.send(send).await,
+            None => send.await,
+        };
+        let res = match result {
             Ok(res) => res,
             Err(e) => {
-                error!(
-                    "Failed to send typed request worker_url={} route={} error={}",
-                    worker_url, route, e
-                );
-
-                drop(load);
-                return (
+                let mut response = (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     format!("Request failed: {}", e),
                 )
                     .into_response();
+                error!(
+                    "Failed to send typed request worker_url={} route={} error={}",
+                    worker_url, route, e
+                );
+                if let Some(forward) = &forward {
+                    let pre_send = forward.is_pre_send(&e);
+                    let (phase, failure) = if pre_send {
+                        ("connect", TransportFailure::BeforeSend)
+                    } else {
+                        ("send_or_wait_headers", TransportFailure::DeliveryUnknown)
+                    };
+                    forward.log(phase, response.status().as_u16(), Some(&e));
+                    response.extensions_mut().insert(failure);
+                }
+                return response;
             }
         };
 
@@ -1615,6 +1701,9 @@ impl Router {
 
             let response = match res.bytes().await {
                 Ok(body) => {
+                    if let Some(forward) = &forward {
+                        forward.log("complete", status.as_u16(), None);
+                    }
                     if let Some(completion) = &program_completion {
                         completion.observe_json(&body);
                     }
@@ -1625,7 +1714,12 @@ impl Router {
                 }
                 Err(e) => {
                     let error_msg = format!("Failed to get response body: {}", e);
-                    (StatusCode::INTERNAL_SERVER_ERROR, error_msg).into_response()
+                    let mut response = (StatusCode::INTERNAL_SERVER_ERROR, error_msg).into_response();
+                    if let Some(forward) = &forward {
+                        forward.log("response_body", status.as_u16(), Some(&e));
+                        response.extensions_mut().insert(TransportFailure::DeliveryUnknown);
+                    }
+                    response
                 }
             };
 
@@ -1665,6 +1759,8 @@ impl Router {
                 let mut stream = stream;
                 let mut first_sse = true;
                 let mut stream_succeeded = true;
+                let mut stream_error = None;
+                let mut forward = forward;
                 loop {
                     let chunk = tokio::select! {
                         biased;
@@ -1680,6 +1776,9 @@ impl Router {
                         Ok(bytes) => {
                             if first_sse {
                                 first_sse = false;
+                                if let Some(forward) = &mut forward {
+                                    forward.first_stream_chunk();
+                                }
                                 load.first_chunk();
                                 let first_ms = t_send.elapsed().as_secs_f64() * 1000.0;
                                 if stages_on {
@@ -1706,11 +1805,22 @@ impl Router {
                         Err(e) => {
                             stream_succeeded = false;
                             let _ = tx.send(Err(format!("Stream error: {}", e)));
+                            stream_error = Some(e);
                             break;
                         }
                     }
                 }
                 load.release();
+                if let Some(forward) = &forward {
+                    let phase = if stream_error.is_some() {
+                        "response_body"
+                    } else if stream_succeeded {
+                        "complete"
+                    } else {
+                        "downstream_closed"
+                    };
+                    forward.log(phase, status.as_u16(), stream_error.as_ref());
+                }
                 if let Some(completion) = &completion {
                     completion.finish(stream_succeeded);
                 }
@@ -1747,6 +1857,8 @@ impl Router {
                 let mut stream = stream;
                 let mut first_sse = true;
                 let mut stream_succeeded = true;
+                let mut stream_error = None;
+                let mut forward = forward;
                 loop {
                     let chunk = tokio::select! {
                         biased;
@@ -1762,6 +1874,9 @@ impl Router {
                         Ok(bytes) => {
                             if first_sse {
                                 first_sse = false;
+                                if let Some(forward) = &mut forward {
+                                    forward.first_stream_chunk();
+                                }
                                 let first_ms = t_send.elapsed().as_secs_f64() * 1000.0;
                                 if stages_on {
                                     let stages = http_stages_json(http_ttfb_ms, first_ms);
@@ -1779,9 +1894,20 @@ impl Router {
                         Err(e) => {
                             stream_succeeded = false;
                             let _ = tx.send(Err(format!("Stream error: {}", e)));
+                            stream_error = Some(e);
                             break;
                         }
                     }
+                }
+                if let Some(forward) = &forward {
+                    let phase = if stream_error.is_some() {
+                        "response_body"
+                    } else if stream_succeeded {
+                        "complete"
+                    } else {
+                        "downstream_closed"
+                    };
+                    forward.log(phase, status.as_u16(), stream_error.as_ref());
                 }
                 if let Some(completion) = &completion {
                     completion.finish(stream_succeeded);
@@ -2972,8 +3098,12 @@ mod tests {
             worker_startup_check_interval_secs: 1,
             intra_node_data_parallel_size: 1,
             api_key: None,
-            client: Client::new(),
+            client: crate::lingjing_forward::observe_client(Client::builder().no_proxy())
+                .build()
+                .unwrap(),
             retry_config: RetryConfig::default(),
+            request_timeout: Duration::from_secs(30),
+            connect_failover: true,
             circuit_breaker_config: CircuitBreakerConfig::default(),
             health_config: HealthConfig::default(),
             frontend: crate::backend::EngineFrontend::new(),
@@ -3003,8 +3133,12 @@ mod tests {
             worker_startup_check_interval_secs: 1,
             intra_node_data_parallel_size: 1,
             api_key: None,
-            client: Client::new(),
+            client: crate::lingjing_forward::observe_client(Client::builder().no_proxy())
+                .build()
+                .unwrap(),
             retry_config: RetryConfig::default(),
+            request_timeout: Duration::from_secs(30),
+            connect_failover: true,
             circuit_breaker_config: CircuitBreakerConfig::default(),
             health_config: HealthConfig::default(),
             frontend: crate::backend::EngineFrontend::new(),
@@ -3336,8 +3470,12 @@ mod tests {
             worker_startup_check_interval_secs: 1,
             intra_node_data_parallel_size: 1,
             api_key: None,
-            client: Client::new(),
+            client: crate::lingjing_forward::observe_client(Client::builder().no_proxy())
+                .build()
+                .unwrap(),
             retry_config: RetryConfig::default(),
+            request_timeout: Duration::from_secs(30),
+            connect_failover: true,
             circuit_breaker_config: CircuitBreakerConfig::default(),
             health_config: HealthConfig::default(),
             frontend: crate::backend::EngineFrontend::new(),
@@ -3405,7 +3543,7 @@ mod tests {
         let mut selected_urls: Vec<String> = Vec::new();
         for _ in 0..10 {
             let worker = router
-                .select_worker_for_model(None, Some(r#"{"prompt": "test"}"#), Some(&header_map))
+                .select_worker_for_model(None, Some(r#"{"prompt": "test"}"#), Some(&header_map), None)
                 .expect("Should select a worker");
             selected_urls.push(worker.url().to_string());
         }
@@ -3435,7 +3573,7 @@ mod tests {
         }
 
         let worker = router
-            .select_worker_for_model(None, Some(r#"{"prompt": "test"}"#), None)
+            .select_worker_for_model(None, Some(r#"{"prompt": "test"}"#), None, None)
             .expect("Should select the remaining healthy worker");
 
         assert_eq!(
@@ -3456,7 +3594,7 @@ mod tests {
             w.set_healthy(false);
         }
 
-        let result = router.select_worker_for_model(None, Some(r#"{"prompt": "test"}"#), None);
+        let result = router.select_worker_for_model(None, Some(r#"{"prompt": "test"}"#), None, None);
         assert!(
             result.is_none(),
             "Should return None when all workers are unavailable"
@@ -3478,6 +3616,7 @@ mod tests {
                 None,
                 Some(r#"{"prompt": "test"}"#),
                 Some(&header_map),
+                None,
             ) {
                 worker_urls_seen.insert(worker.url().to_string());
             }
@@ -3738,7 +3877,7 @@ mod tests {
         let load = tracked.then(|| LoadReservation::acquire(worker.clone() as Arc<dyn Worker>));
         let mut response = router.send_typed_request(
             &serde_json::json!({"text":"owned test", "stream":true}),
-            TypedDispatch { headers: None, route: "/generate", worker_url: &url, is_stream: true, load, prepared: None },
+            TypedDispatch { headers: None, route: "/generate", worker_url: &url, is_stream: true, load, prepared: None, attempt: 0, timeout: None },
             None,
         ).await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -4039,6 +4178,100 @@ mod tests {
         serde_json::from_value(serde_json::json!({"text": "load reservation test", "stream": stream})).unwrap()
     }
 
+    #[tokio::test]
+    async fn chat_connect_refusal_tries_one_different_worker() {
+        // Bound but not listening: deterministic refusal without recycling the port.
+        let refused = tokio::net::TcpSocket::new_v4().unwrap();
+        refused.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let first = format!("http://{}", refused.local_addr().unwrap());
+        let (backup, mut seen) = serve(Some(OK_STREAM)).await;
+        let f = admission_router(&[first.clone(), backup.clone()], false, 1);
+        f.policy.commit_placement(f.workers[0].model_id(), "load reservation test", &first);
+
+        let response = f.router
+            .route_typed_request(None, &gen_req(false), "/v1/chat/completions", None)
+            .await;
+
+        let status = response.status();
+        let body = to_bytes(response.into_body(), 1024).await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(backend_hits(&mut seen), 1);
+        assert_eq!(f.workers[0].load(), 0);
+        assert_eq!(f.workers[1].load(), 0);
+    }
+
+    #[tokio::test]
+    async fn chat_closed_after_post_is_not_replayed() {
+        let (first, mut first_seen) = serve(Some(b"")).await;
+        let (backup, mut backup_seen) = serve(Some(OK_STREAM)).await;
+        let f = admission_router(&[first.clone(), backup], false, 3);
+        f.policy.commit_placement(f.workers[0].model_id(), "load reservation test", &first);
+
+        let response = f.router
+            .route_typed_request(None, &gen_req(false), "/v1/chat/completions", None)
+            .await;
+
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(backend_hits(&mut first_seen), 1);
+        assert_eq!(backend_hits(&mut backup_seen), 0);
+        assert!(f.workers.iter().all(|worker| worker.load() == 0));
+    }
+
+    #[tokio::test]
+    async fn chat_redirect_connect_failure_is_not_replayed() {
+        use tokio::io::AsyncWriteExt;
+
+        let refused = tokio::net::TcpSocket::new_v4().unwrap();
+        refused.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let location = format!("http://{}/other", refused.local_addr().unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let first = format!("http://{}", listener.local_addr().unwrap());
+        let redirect = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            assert!(read_http_request(&mut socket).await.unwrap().starts_with("POST "));
+            let response = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            // Keep listening so an unintended repeat to this worker is visible.
+            listener
+        });
+
+        let (backup, mut seen) = serve(Some(OK_STREAM)).await;
+        let f = admission_router(&[first.clone(), backup], false, 3);
+        f.policy.commit_placement(f.workers[0].model_id(), "load reservation test", &first);
+
+        let response = tokio::time::timeout(
+            Duration::from_secs(2),
+            f.router.route_typed_request(None, &gen_req(false), "/v1/chat/completions", None),
+        ).await.unwrap();
+
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let _listener = redirect.await.unwrap();
+        assert_eq!(backend_hits(&mut seen), 0);
+        assert!(f.workers.iter().all(|worker| worker.load() == 0));
+    }
+
+    #[tokio::test]
+    async fn chat_connect_failover_stops_after_backup_http_failure() {
+        let refused = tokio::net::TcpSocket::new_v4().unwrap();
+        refused.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let first = format!("http://{}", refused.local_addr().unwrap());
+        let (backup, mut seen) = serve(Some(
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )).await;
+        let f = admission_router(&[first.clone(), backup], false, 3);
+        f.policy.commit_placement(f.workers[0].model_id(), "load reservation test", &first);
+
+        let response = f.router
+            .route_typed_request(None, &gen_req(false), "/v1/chat/completions", None)
+            .await;
+
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(backend_hits(&mut seen), 1);
+        assert!(f.workers.iter().all(|worker| worker.load() == 0));
+    }
+
     async fn client_drops_before_headers(stream: bool) {
         let (url, mut seen) = serve(None).await;
         let (router, worker) = cache_aware_router_with(&url, 1);
@@ -4074,7 +4307,7 @@ mod tests {
         worker.increment_load(); // another request in flight on this worker
         let response = router.send_typed_request(
             &serde_json::json!({"text": "body error", "stream": false}),
-            TypedDispatch { headers: None, route: "/generate", worker_url: &url, is_stream: false, load: Some(LoadReservation::acquire(worker.clone())), prepared: None },
+            TypedDispatch { headers: None, route: "/generate", worker_url: &url, is_stream: false, load: Some(LoadReservation::acquire(worker.clone())), prepared: None, attempt: 0, timeout: None },
             None,
         ).await;
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
@@ -4198,7 +4431,7 @@ mod tests {
         worker.increment_load(); // another request in flight on this worker
         let response = router.send_typed_request(
             &serde_json::json!({"text": "error stream", "stream": true}),
-            TypedDispatch { headers: None, route: "/generate", worker_url: &url, is_stream: true, load: Some(LoadReservation::acquire(worker.clone())), prepared: None },
+            TypedDispatch { headers: None, route: "/generate", worker_url: &url, is_stream: true, load: Some(LoadReservation::acquire(worker.clone())), prepared: None, attempt: 0, timeout: None },
             None,
         ).await;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
