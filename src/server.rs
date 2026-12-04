@@ -1060,7 +1060,15 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
         .timeout(Duration::from_secs(config.request_timeout_secs))
         .connect_timeout(Duration::from_secs(10))
         .tcp_nodelay(true)
-        .tcp_keepalive(Some(Duration::from_secs(30)));
+        .tcp_keepalive(Some(Duration::from_secs(30)))
+        .tcp_keepalive_interval(Duration::from_secs(30))
+        .tcp_keepalive_retries(6u32);
+    // Tolerate missed probes while bounding Linux TCP stalls with
+    // unacknowledged data or an unresponsive idle peer.
+    #[cfg(target_os = "linux")]
+    {
+        client_builder = client_builder.tcp_user_timeout(Some(Duration::from_secs(200)));
+    }
     if config.pool_idle_timeout_secs == 0 {
         client_builder = client_builder.pool_max_idle_per_host(0);
     } else {
