@@ -1,10 +1,10 @@
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
-use serde_json::{from_str, to_string, to_value, to_vec};
+use serde_json::{from_str, json, to_string, to_value, to_vec};
 use std::time::Instant;
 
 use vllm_router_rs::protocols::spec::{
-    ChatCompletionRequest, ChatMessage, CompletionRequest, GenerateParameters, GenerateRequest,
-    PromptInput, SamplingParams, UserMessageContent,
+    ChatCompletionRequest, CompletionRequest, GenerateParameters, GenerateRequest, PromptInput,
+    SamplingParams,
 };
 
 /// Create a default GenerateRequest for benchmarks with minimal fields set
@@ -149,18 +149,8 @@ fn create_sample_chat_completion_request() -> ChatCompletionRequest {
     ChatCompletionRequest {
         model: Some("gpt-3.5-turbo".to_string()),
         messages: vec![
-            ChatMessage::System {
-                role: "system".to_string(),
-                content: UserMessageContent::Text("You are a helpful assistant".to_string()),
-                name: None,
-            },
-            ChatMessage::User {
-                role: "user".to_string(),
-                content: UserMessageContent::Text(
-                    "Explain quantum computing in simple terms".to_string(),
-                ),
-                name: None,
-            },
+            json!({"role": "system", "content": "You are a helpful assistant"}),
+            json!({"role": "user", "content": "Explain quantum computing in simple terms"}),
         ],
         max_tokens: Some(150),
         max_completion_tokens: Some(150),
@@ -190,29 +180,21 @@ fn create_sample_completion_request() -> CompletionRequest {
 }
 
 fn create_large_chat_completion_request() -> ChatCompletionRequest {
-    let mut messages = vec![ChatMessage::System {
-        role: "system".to_string(),
-        content: UserMessageContent::Text(
-            "You are a helpful assistant with extensive knowledge.".to_string(),
-        ),
-        name: None,
-    }];
+    let mut messages = vec![json!({
+        "role": "system",
+        "content": "You are a helpful assistant with extensive knowledge.",
+    })];
 
     // Add many user/assistant pairs to simulate a long conversation
     for i in 0..50 {
-        messages.push(ChatMessage::User {
-            role: "user".to_string(),
-            content: UserMessageContent::Text(format!("Question {}: What do you think about topic number {} which involves complex reasoning about multiple interconnected systems and their relationships?", i, i)),
-            name: None,
-        });
-        messages.push(ChatMessage::Assistant {
-            role: "assistant".to_string(),
-            content: Some(UserMessageContent::Text(format!("Answer {}: This is a detailed response about topic {} that covers multiple aspects and provides comprehensive analysis of the interconnected systems you mentioned.", i, i))),
-            name: None,
-            tool_calls: None,
-            function_call: None,
-            reasoning: None,
-        });
+        messages.push(json!({
+            "role": "user",
+            "content": format!("Question {}: What do you think about topic number {} which involves complex reasoning about multiple interconnected systems and their relationships?", i, i),
+        }));
+        messages.push(json!({
+            "role": "assistant",
+            "content": format!("Answer {}: This is a detailed response about topic {} that covers multiple aspects and provides comprehensive analysis of the interconnected systems you mentioned.", i, i),
+        }));
     }
 
     ChatCompletionRequest {
