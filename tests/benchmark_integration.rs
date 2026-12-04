@@ -6,8 +6,8 @@
 use serde_json::{from_str, to_string, to_value};
 use vllm_router_rs::core::{BasicWorker, WorkerType};
 use vllm_router_rs::protocols::spec::{
-    ChatCompletionRequest, ChatMessage, CompletionRequest, GenerateParameters, GenerateRequest,
-    PromptInput, SamplingParams, UserMessageContent,
+    ChatCompletionRequest, CompletionRequest, GenerateParameters, GenerateRequest, PromptInput,
+    SamplingParams,
 };
 
 /// Create a default GenerateRequest for benchmarks with minimal fields set
@@ -161,11 +161,7 @@ fn test_benchmark_request_creation() {
 
     let chat_req = ChatCompletionRequest {
         model: Some("test-model".to_string()),
-        messages: vec![ChatMessage::User {
-            role: "user".to_string(),
-            content: UserMessageContent::Text("Test message".to_string()),
-            name: None,
-        }],
+        messages: vec![serde_json::json!({"role":"user","content":"Test message"})],
         max_tokens: Some(150),
         max_completion_tokens: Some(150),
         temperature: Some(0.7),

@@ -271,23 +271,6 @@ pub enum UserMessageContent {
     Parts(Vec<ContentPart>),
 }
 
-impl UserMessageContent {
-    /// Return non-empty textual parts in wire order for prefix-aware routing.
-    fn routing_texts(&self) -> Vec<&str> {
-        match self {
-            Self::Text(text) if !text.trim().is_empty() => vec![text.as_str()],
-            Self::Text(_) => Vec::new(),
-            Self::Parts(parts) => parts
-                .iter()
-                .filter_map(|part| match part {
-                    ContentPart::Text { text } if !text.trim().is_empty() => Some(text.as_str()),
-                    _ => None,
-                })
-                .collect(),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "type")]
 pub enum ContentPart {
@@ -371,7 +354,8 @@ pub struct ChatCompletionRequest {
     pub model: Option<String>,
 
     /// A list of messages comprising the conversation so far
-    pub messages: Vec<ChatMessage>,
+    #[serde(deserialize_with = "deserialize_request_messages")]
+    pub messages: Vec<Value>,
 
     /// What sampling temperature to use, between 0 and 2
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -551,6 +535,92 @@ pub struct ChatCompletionRequest {
     pub other: serde_json::Map<String, serde_json::Value>,
 }
 
+// HTTP workers own the message schema. Keep each JSON value for forwarding and
+// validate only the role needed to interpret the routing projection.
+fn deserialize_request_messages<'de, D>(deserializer: D) -> Result<Vec<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let messages = Vec::<Value>::deserialize(deserializer)?;
+    for (i, message) in messages.iter().enumerate() {
+        if message.get("role").and_then(Value::as_str).is_none() {
+            return Err(serde::de::Error::custom(format!(
+                "messages[{i}].role must be a string"
+            )));
+        }
+    }
+    Ok(messages)
+}
+
+#[derive(Clone, Copy)]
+enum RoutingText {
+    Prefix,
+    Program,
+}
+
+impl RoutingText {
+    fn field(self, text: &str) -> &str {
+        match self {
+            Self::Prefix => text,
+            Self::Program => text.trim(),
+        }
+    }
+
+    fn append_message(self, message: &Value, out: &mut Vec<String>) {
+        let Some(role) = message["role"].as_str() else {
+            return;
+        };
+        let content = &message["content"];
+        if role == "function" {
+            if let Some(text) = content.as_str() {
+                let name = message["name"].as_str().unwrap_or_default();
+                if matches!(self, Self::Prefix) || !text.trim().is_empty() {
+                    out.push(format!(
+                        "function:{}:{}",
+                        self.field(name),
+                        self.field(text)
+                    ));
+                }
+            }
+            return;
+        }
+
+        let mut append_text = |text: &str| {
+            if !text.trim().is_empty() {
+                out.push(format!("{role}:{}", self.field(text)));
+            }
+        };
+        if let Some(text) = content.as_str() {
+            append_text(text);
+        } else if let Some(parts) = content.as_array() {
+            for part in parts {
+                if part["type"] == "text" {
+                    if let Some(text) = part["text"].as_str() {
+                        append_text(text);
+                    }
+                }
+            }
+        }
+        if role == "assistant" {
+            if let Some(calls) = message["tool_calls"].as_array() {
+                for call in calls {
+                    self.append_call("assistant_tool_call", &call["function"], out);
+                }
+            }
+            self.append_call("assistant_function_call", &message["function_call"], out);
+        }
+    }
+
+    fn append_call(self, label: &str, call: &Value, out: &mut Vec<String>) {
+        if let Some(name) = call["name"].as_str() {
+            let args = call["arguments"].as_str().unwrap_or_default();
+            if matches!(self, Self::Prefix) || !args.trim().is_empty() {
+                out.push(format!("{label}:{}:{}", self.field(name), self.field(args)));
+            }
+        }
+    }
+}
+
 impl ChatCompletionRequest {
     /// Prefix-ordered routing text for cache-aware routing of chat requests
     /// without a session id (lingjing patch).
@@ -575,63 +645,7 @@ impl ChatCompletionRequest {
             }
         }
         for message in &self.messages {
-            match message {
-                ChatMessage::System { content, .. } => {
-                    for text in content.routing_texts() {
-                        parts.push(format!("system:{}", text));
-                    }
-                }
-                ChatMessage::User { content, .. } => {
-                    for text in content.routing_texts() {
-                        parts.push(format!("user:{}", text));
-                    }
-                }
-                ChatMessage::Assistant {
-                    content,
-                    tool_calls,
-                    function_call,
-                    ..
-                } => {
-                    if let Some(content) = content {
-                        for text in content.routing_texts() {
-                            parts.push(format!("assistant:{}", text));
-                        }
-                    }
-                    if let Some(calls) = tool_calls {
-                        for call in calls {
-                            parts.push(format!(
-                                "assistant_tool_call:{}:{}",
-                                call.function.name,
-                                call.function.arguments.as_deref().unwrap_or("")
-                            ));
-                        }
-                    }
-                    if let Some(call) = function_call {
-                        parts.push(format!(
-                            "assistant_function_call:{}:{}",
-                            call.name,
-                            call.arguments.as_deref().unwrap_or("")
-                        ));
-                    }
-                }
-                ChatMessage::Tool { content, .. } => {
-                    if let Some(text) = content.as_str() {
-                        parts.push(format!("tool:{}", text));
-                    } else if let Some(items) = content.as_array() {
-                        for item in items {
-                            if let Some(text) = item.get("text").and_then(Value::as_str) {
-                                parts.push(format!("tool:{}", text));
-                            }
-                        }
-                    }
-                }
-                ChatMessage::Function { content, name, .. } => {
-                    parts.push(format!("function:{}:{}", name, content));
-                }
-                // Model-specific roles (e.g. developer) still occupy prompt
-                // positions; keep them so later turns stay prefix-aligned.
-                ChatMessage::Other(value) => parts.push(format!("other:{}", value)),
-            }
+            RoutingText::Prefix.append_message(message, &mut parts);
         }
         parts.join("\n")
     }
@@ -662,73 +676,7 @@ impl GenerationRequest for ChatCompletionRequest {
     fn extract_text_for_program_scheduling(&self) -> String {
         let mut parts = Vec::new();
         for message in &self.messages {
-            match message {
-                ChatMessage::System { content, .. } => {
-                    for text in content.routing_texts() {
-                        parts.push(format!("system:{}", text.trim()));
-                    }
-                }
-                ChatMessage::User { content, .. } => {
-                    for text in content.routing_texts() {
-                        parts.push(format!("user:{}", text.trim()));
-                    }
-                }
-                ChatMessage::Assistant {
-                    content,
-                    tool_calls,
-                    function_call,
-                    ..
-                } => {
-                    if let Some(content) = content {
-                        for text in content.routing_texts() {
-                            parts.push(format!("assistant:{}", text.trim()));
-                        }
-                    }
-                    if let Some(calls) = tool_calls {
-                        for call in calls {
-                            if let Some(arguments) = &call.function.arguments {
-                                if !arguments.trim().is_empty() {
-                                    parts.push(format!(
-                                        "assistant_tool_call:{}:{}",
-                                        call.function.name.trim(),
-                                        arguments.trim()
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                    if let Some(call) = function_call {
-                        if let Some(arguments) = &call.arguments {
-                            if !arguments.trim().is_empty() {
-                                parts.push(format!(
-                                    "assistant_function_call:{}:{}",
-                                    call.name.trim(),
-                                    arguments.trim()
-                                ));
-                            }
-                        }
-                    }
-                }
-                ChatMessage::Tool { content, .. } => {
-                    if let Some(text) = content.as_str() {
-                        if !text.trim().is_empty() {
-                            parts.push(format!("tool:{}", text.trim()));
-                        }
-                    } else if let Some(items) = content.as_array() {
-                        for item in items {
-                            if let Some(text) = item.get("text").and_then(Value::as_str) {
-                                if !text.trim().is_empty() {
-                                    parts.push(format!("tool:{}", text.trim()));
-                                }
-                            }
-                        }
-                    }
-                }
-                ChatMessage::Function { content, name, .. } if !content.trim().is_empty() => {
-                    parts.push(format!("function:{}:{}", name.trim(), content.trim()));
-                }
-                _ => {}
-            }
+            RoutingText::Program.append_message(message, &mut parts);
         }
         if let Some(tools) = &self.tools {
             let mut tools = tools.iter().collect::<Vec<_>>();
@@ -1878,6 +1826,8 @@ impl UsageInfo {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct StreamOptions {
+    #[serde(flatten)]
+    pub other: serde_json::Map<String, Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub include_usage: Option<bool>,
 }
@@ -4249,7 +4199,10 @@ mod tests {
         });
 
         let request: ChatCompletionRequest = serde_json::from_value(original.clone()).unwrap();
-        assert!(matches!(&request.messages[0], ChatMessage::Other(_)));
+        assert_eq!(
+            request.messages,
+            original["messages"].as_array().unwrap().as_slice()
+        );
 
         let serialized = serde_json::to_value(request).unwrap();
         for (key, expected) in original.as_object().unwrap() {

@@ -12,10 +12,7 @@ use std::sync::Arc;
 use tower::ServiceExt;
 use vllm_router_rs::{
     config::{RouterConfig, RoutingMode},
-    protocols::spec::{
-        ChatCompletionRequest, ChatMessage, CompletionRequest, GenerateRequest, PromptInput,
-        UserMessageContent,
-    },
+    protocols::spec::{ChatCompletionRequest, CompletionRequest, GenerateRequest, PromptInput},
     routers::{openai_router::OpenAIRouter, RouterTrait},
 };
 
@@ -227,11 +224,8 @@ async fn test_openai_router_chat_completion_with_mock() {
 
     // Create a minimal chat completion request
     let mut chat_request = create_minimal_chat_request();
-    chat_request.messages = vec![ChatMessage::User {
-        role: "user".to_string(),
-        content: UserMessageContent::Text("Hello, how are you?".to_string()),
-        name: None,
-    }];
+    chat_request.messages =
+        vec![serde_json::json!({"role":"user","content":"Hello, how are you?"})];
     chat_request.temperature = Some(0.7);
 
     // Route the request

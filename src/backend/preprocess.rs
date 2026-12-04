@@ -8,6 +8,8 @@ use std::time::Instant;
 use anyhow::{anyhow, Result};
 use dashmap::DashMap;
 use parking_lot::RwLock;
+use serde::Deserialize;
+use serde_json::Value;
 
 use super::encode_cache::FrontendCache;
 use crate::tokenizer::{TokenizerCacheConfig, TokenizerCacheStats};
@@ -16,8 +18,7 @@ use super::vllm_frontend::{
     chat_request_from_openai, system_text, tool_text, user_text, OpenAiChatRequest, VllmFrontend,
 };
 use crate::protocols::spec::{
-    ChatCompletionRequest, ChatMessage as SpecChatMessage, ToolChoice as SpecToolChoice,
-    ToolChoiceValue, UserMessageContent,
+    ChatCompletionRequest, ToolCall, ToolChoice as SpecToolChoice, ToolChoiceValue,
 };
 use vllm_chat::{
     AssistantContentBlock, AssistantToolCall, ChatTool, ChatToolChoice,
@@ -300,45 +301,43 @@ fn tokenize_vllm(request: &ChatCompletionRequest, frontend: &VllmFrontend) -> Re
 }
 
 fn spec_messages_to_upstream(
-    messages: &[SpecChatMessage],
+    messages: &[Value],
 ) -> Result<Vec<super::vllm_frontend::UpstreamChatMessage>> {
     messages
         .iter()
         .map(|message| {
-            Ok(match message {
-                SpecChatMessage::System { content, .. } => system_text(user_content_text(content)?),
-                SpecChatMessage::User { content, .. } => user_text(user_content_text(content)?),
-                SpecChatMessage::Assistant {
-                    content,
-                    tool_calls,
-                    reasoning,
-                    ..
-                } => {
+            Ok(match message["role"].as_str().unwrap_or_default() {
+                "system" => system_text(user_content_text(&message["content"])?),
+                "user" => user_text(user_content_text(&message["content"])?),
+                "assistant" => {
+                    let reasoning = message["reasoning"]
+                        .as_str()
+                        .or_else(|| message["reasoning_content"].as_str());
                     let mut blocks = Vec::new();
-                    if let Some(reasoning) = reasoning.as_ref().filter(|text| !text.is_empty()) {
+                    if let Some(reasoning) = reasoning.filter(|text| !text.is_empty()) {
                         blocks.push(AssistantContentBlock::Reasoning {
-                            text: reasoning.clone(),
+                            text: reasoning.to_owned(),
                         });
                     }
-                    if let Some(content) = content {
+                    if !message["content"].is_null() {
                         blocks.push(AssistantContentBlock::Text {
-                            text: user_content_text(content)?,
+                            text: user_content_text(&message["content"])?,
                         });
                     }
-                    if let Some(tool_calls) = tool_calls {
-                        for call in tool_calls {
+                    if !message["tool_calls"].is_null() {
+                        let calls = Vec::<ToolCall>::deserialize(&message["tool_calls"])?;
+                        for call in calls {
                             if call.tool_type != "function" {
                                 return Err(anyhow!(
                                     "only function assistant tool calls are supported"
                                 ));
                             }
                             blocks.push(AssistantContentBlock::ToolCall(AssistantToolCall {
-                                id: call.id.clone(),
-                                name: call.function.name.clone(),
+                                id: call.id,
+                                name: call.function.name,
                                 arguments: call
                                     .function
                                     .arguments
-                                    .clone()
                                     .unwrap_or_else(|| "{}".to_string()),
                             }));
                         }
@@ -350,28 +349,19 @@ fn spec_messages_to_upstream(
                     }
                     super::vllm_frontend::UpstreamChatMessage::assistant_blocks(blocks)
                 }
-                SpecChatMessage::Tool {
-                    content,
-                    tool_call_id,
-                    ..
-                } => {
-                    let text = content.as_str().ok_or_else(|| {
+                "tool" => {
+                    let text = message["content"].as_str().ok_or_else(|| {
                         anyhow!("tool message content must be a string on the gRPC path")
                     })?;
-                    tool_text(text, tool_call_id)
+                    let id = message["tool_call_id"].as_str().unwrap_or_default();
+                    tool_text(text, id)
                 }
-                SpecChatMessage::Function { .. } => {
+                "function" => {
                     return Err(anyhow!(
                         "legacy function messages are not supported by vllm-chat"
                     ));
                 }
-                SpecChatMessage::Other(value) => {
-                    // HTTP backends can forward unknown roles verbatim, but vllm-chat
-                    // cannot represent them, so the gRPC frontend rejects them.
-                    let role = value
-                        .get("role")
-                        .and_then(serde_json::Value::as_str)
-                        .expect("ChatMessage::Other must contain a string `role`");
+                role => {
                     return Err(anyhow!(
                         "chat message role `{role}` is not supported by the router gRPC frontend"
                     ));
@@ -435,26 +425,28 @@ fn spec_reasoning_effort(request: &ChatCompletionRequest) -> Result<Option<VllmR
         .transpose()
 }
 
-fn user_content_text(content: &UserMessageContent) -> Result<String> {
-    match content {
-        UserMessageContent::Text(text) => Ok(text.clone()),
-        UserMessageContent::Parts(parts) => {
-            let mut text = String::new();
-            for part in parts {
-                match part {
-                    crate::protocols::spec::ContentPart::Text { text: part } => {
-                        text.push_str(part);
-                    }
-                    crate::protocols::spec::ContentPart::ImageUrl { .. } => {
-                        return Err(anyhow!(
-                            "multimodal chat is not supported by the token_ids-only gRPC path"
-                        ));
-                    }
-                }
-            }
-            Ok(text)
-        }
+fn user_content_text(content: &Value) -> Result<String> {
+    if let Some(text) = content.as_str() {
+        return Ok(text.to_owned());
     }
+    let parts = content.as_array().ok_or_else(|| {
+        anyhow!("message content must be a string or text parts on the gRPC path")
+    })?;
+    let mut text = String::new();
+    for part in parts {
+        let kind = part["type"].as_str().unwrap_or("<invalid>");
+        if kind != "text" {
+            return Err(anyhow!(
+                "content part `{kind}` is not supported by the token_ids-only gRPC path"
+            ));
+        }
+        text.push_str(
+            part["text"]
+                .as_str()
+                .ok_or_else(|| anyhow!("text part requires a string on the gRPC path"))?,
+        );
+    }
+    Ok(text)
 }
 
 #[cfg(test)]
@@ -578,6 +570,19 @@ mod tests {
                     && call.name == "weather"
                     && call.arguments == "{\"city\":\"Paris\"}"
         ));
+    }
+
+    #[test]
+    fn rejects_unsupported_grpc_content_parts() {
+        for kind in ["video_url", "input_audio", "file", "future_part"] {
+            let msg = serde_json::json!({"role":"user","content":[
+                {"type":"text","text":"read this"}, {"type":kind}
+            ]});
+            let err = spec_messages_to_upstream(&[msg]).unwrap_err();
+            assert!(err
+                .to_string()
+                .contains(&format!("content part `{kind}` is not supported")));
+        }
     }
 
     #[test]
