@@ -48,9 +48,8 @@ fn routing_keeps_only_text_from_mixed_parts() {
     );
 }
 
-#[tokio::test]
-async fn worker_receives_original_chat_messages() {
-    let (send, mut received) = mpsc::channel(2);
+async fn recording_router() -> (reqwest::Client, String, mpsc::Receiver<Value>) {
+    let (send, received) = mpsc::channel(2);
     let worker = serve(
         Router::new()
             .route("/health", get(|| async { "ok" }))
@@ -91,18 +90,19 @@ async fn worker_receives_original_chat_messages() {
         &config,
     ))
     .await;
+    (client, format!("{base}/v1/chat/completions"), received)
+}
+
+#[tokio::test]
+async fn worker_receives_original_chat_messages() {
+    let (client, url, mut received) = recording_router().await;
     for stream in [true, false] {
         let mut sent = json!({"model":"m", "messages":mixed_messages(), "stream":stream,
             "thinking":{"type":"enabled"}, "chat_template_kwargs":{"enable_thinking":true}, "reasoning_effort":"high"});
         if stream {
             sent["stream_options"] = json!({"include_usage":true, "include_obfuscation":false});
         }
-        let reply = client
-            .post(format!("{base}/v1/chat/completions"))
-            .json(&sent)
-            .send()
-            .await
-            .unwrap();
+        let reply = client.post(&url).json(&sent).send().await.unwrap();
         assert_eq!(reply.status(), 200);
         reply.bytes().await.unwrap();
         let observed = received
@@ -110,6 +110,38 @@ async fn worker_receives_original_chat_messages() {
             .expect("worker received the chat request");
         for (field, value) in sent.as_object().unwrap() {
             assert_eq!(&observed[field], value, "worker field {field}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn worker_receives_original_tools() {
+    let (client, url, mut received) = recording_router().await;
+    let plain = json!([
+        {"type": "function", "function": {
+            "name": "weather", "description": "Look up the weather",
+            "parameters": {"type": "object", "properties": {
+                "location": {"type": "object", "properties": {"city": {"type": "string"}}}
+            }}
+        }},
+        {"type": "function", "function": {"name": "clock", "parameters": {"type": "object"}}}
+    ]);
+    let mut extended = plain.clone();
+    extended[0]["cache_control"] = json!({"type": "ephemeral"});
+    extended[0]["vendor_tool"] = json!(["one", "two"]);
+    extended[0]["function"]["strict"] = json!(true);
+    extended[0]["function"]["vendor_function"] = json!({"version": 2});
+    extended[1]["function"]["strict"] = json!(false);
+
+    for stream in [false, true] {
+        for tools in [&plain, &extended] {
+            let sent = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}],
+                "tools": tools, "stream": stream});
+            let reply = client.post(&url).json(&sent).send().await.unwrap();
+            assert_eq!(reply.status(), 200);
+            reply.bytes().await.unwrap();
+            let observed = received.try_recv().expect("worker received tools");
+            assert_eq!(&observed["tools"], tools, "worker tools (stream={stream})");
         }
     }
 }

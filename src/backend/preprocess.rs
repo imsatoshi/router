@@ -385,7 +385,7 @@ fn spec_tools_to_upstream(request: &ChatCompletionRequest) -> Result<Vec<ChatToo
                 name: tool.function.name.clone(),
                 description: tool.function.description.clone(),
                 parameters: tool.function.parameters.clone(),
-                strict: None,
+                strict: tool.function.strict,
             })
         })
         .collect()
@@ -613,6 +613,7 @@ mod tests {
                 "function": {
                     "name": "weather",
                     "description": "lookup weather",
+                    "strict": true,
                     "parameters": {"type": "object"}
                 }
             }],
@@ -647,6 +648,7 @@ mod tests {
         .unwrap();
         assert_eq!(chat.tools().len(), 1);
         assert_eq!(chat.tools()[0].name, "weather");
+        assert_eq!(chat.tools()[0].strict, Some(true));
         assert!(matches!(
             chat.tool_choice(),
             ChatToolChoice::Function { name } if name == "weather"
