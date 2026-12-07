@@ -286,6 +286,7 @@ struct TypedDispatch<'a> {
     prepared: Option<crate::backend::PreparedRequest>,
     /// Body to forward instead of `typed_req` (usage-injected HTTP stream).
     request_body: Option<serde_json::Value>,
+    timeout: Option<Duration>,
 }
 
 struct SelectedWorker {
@@ -305,6 +306,8 @@ pub struct Router {
     intra_node_data_parallel_size: usize,
     api_key: Option<String>,
     retry_config: RetryConfig,
+    request_timeout: Duration,
+    connect_failover: bool,
     circuit_breaker_config: CircuitBreakerConfig,
     kv_aware_session_affinity_ttl_secs: Option<u64>,
     health_config: HealthConfig,
@@ -796,6 +799,8 @@ impl Router {
             intra_node_data_parallel_size: ctx.router_config.intra_node_data_parallel_size,
             api_key: ctx.router_config.api_key.clone(),
             retry_config: ctx.router_config.effective_retry_config(),
+            request_timeout: Duration::from_secs(ctx.router_config.request_timeout_secs),
+            connect_failover: !ctx.router_config.disable_retries,
             circuit_breaker_config: core_cb_config,
             kv_aware_session_affinity_ttl_secs: ctx
                 .router_config
@@ -1999,8 +2004,18 @@ impl Router {
         let recovering = &recovering;
         let affinity_key = &affinity_key;
         let arrival = &arrival;
+        // The legacy connector recovery is independent of the ordinary HTTP
+        // status retry budget. In particular max_retries=1 still permits one
+        // connector-proven recovery unless disable_retries is set.
+        let mut execution_config = self.retry_config.clone();
+        let widened_budget = self.connect_failover && execution_config.max_retries <= 1;
+        if widened_budget {
+            execution_config.max_retries = 2;
+            execution_config.initial_backoff_ms = 0;
+            execution_config.max_backoff_ms = 0;
+        }
         let mut response = RetryExecutor::execute_response_with_retry(
-            &self.retry_config,
+            &execution_config,
             // operation per attempt
             |attempt: u32| async move {
                 crate::lingjing_request_log::begin_attempt(attempt);
@@ -2233,6 +2248,13 @@ impl Router {
                     headers.insert("x-request-id", id);
                     Some(headers)
                 });
+                let timeout = if attempt > 0 && recovering.load(std::sync::atomic::Ordering::Relaxed) {
+                    let remaining = self.request_timeout.saturating_sub(start.elapsed());
+                    if remaining.is_zero() {
+                        return (StatusCode::GATEWAY_TIMEOUT, "Worker recovery deadline elapsed").into_response();
+                    }
+                    Some(remaining)
+                } else { None };
                 let mut response = self
                     .send_typed_request(
                         typed_req,
@@ -2245,6 +2267,7 @@ impl Router {
                             load,
                             prepared: (*prepared).clone(),
                             request_body: injected_body.clone(),
+                            timeout,
                         },
                         program_completion.clone(),
                     )
@@ -2264,6 +2287,9 @@ impl Router {
                     // endpoint share the failed connector.
                     if failure == crate::lingjing_forward::TransportFailure::BeforeSend
                         && attempt == 0 && kv_ops.is_some() && program_completion.is_none()
+                        && self.connect_failover
+                        && start.elapsed() < self.request_timeout
+                        && workers.iter().any(|candidate| candidate.is_available() && candidate.base_url() != worker.base_url())
                     {
                         recovering.store(true, std::sync::atomic::Ordering::Relaxed);
                         failed_workers.lock().extend(workers.iter()
@@ -2289,6 +2315,12 @@ impl Router {
                 match res.extensions().get::<crate::lingjing_forward::TransportFailure>() {
                     Some(crate::lingjing_forward::TransportFailure::BeforeSend) => attempt == 0,
                     Some(crate::lingjing_forward::TransportFailure::DeliveryUnknown) => false,
+                    None if widened_budget => {
+                        if is_retryable_status(res.status()) {
+                            RouterMetrics::record_retries_exhausted(route);
+                        }
+                        false
+                    }
                     None => is_retryable_status(res.status()),
                 }
             },
@@ -2459,6 +2491,7 @@ impl Router {
             load,
             prepared,
             request_body,
+            timeout,
         } = dispatch;
         let completion_echo = completion.map(|input| input.echo);
         let load_incremented = load.tracks_worker();
@@ -2587,6 +2620,10 @@ impl Router {
             // The usage filter consumes SSE text. Negotiate an identity body
             // even when the original client accepts compressed responses.
             request_builder = request_builder.header(http::header::ACCEPT_ENCODING, "identity");
+        }
+
+        if let Some(timeout) = timeout {
+            request_builder = request_builder.timeout(timeout);
         }
 
         // Opt-in: VLLM_ROUTER_STAGES=1. HTTP remains a transparent proxy; the
@@ -5604,6 +5641,7 @@ mod tests {
                     load: RequestLoadGuard::new(None, None),
                     prepared: None,
                     request_body: None,
+                    timeout: None,
                 },
                 None,
             )
@@ -5766,6 +5804,8 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         for mode in [
             "refused",
+            "refused_disabled",
+            "refused_deadline",
             "after_send",
             "timeout",
             "truncated_body",
@@ -5780,16 +5820,20 @@ mod tests {
                     .build()
                     .unwrap();
             fixture.router.retry_config = RetryConfig {
-                max_retries: 4,
+                max_retries: 1,
                 initial_backoff_ms: 0,
                 max_backoff_ms: 0,
                 jitter_factor: 0.0,
                 ..Default::default()
             };
+            fixture.router.connect_failover = mode != "refused_disabled";
+            if mode == "refused_deadline" {
+                fixture.router.request_timeout = Duration::ZERO;
+            }
             fixture.servers[0].abort();
             let _ = (&mut fixture.servers[0]).await;
             let received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let fault = if mode == "refused" {
+            let fault = if mode.starts_with("refused") {
                 None
             } else {
                 let address = fixture.workers[0]
@@ -5863,6 +5907,13 @@ mod tests {
                         .count(),
                     1
                 );
+            } else if mode.starts_with("refused") {
+                assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+                assert!(fixture
+                    .calls
+                    .lock()
+                    .iter()
+                    .all(|(_, path, _)| path != "/v1/completions"));
             } else {
                 if mode == "partial_sse" {
                     assert_eq!(response.status(), StatusCode::OK);
@@ -5888,6 +5939,37 @@ mod tests {
             assert_eq!(fixture.workers[0].load(), 1, "{mode}");
             assert_eq!(fixture.workers[1].load(), 0, "{mode}");
         }
+    }
+
+    #[tokio::test]
+    async fn lingjing_connector_budget_does_not_widen_status_retries() {
+        let ids = vec![0, 1, 2, 3, 4, 5];
+        let mut fixture = http_kv_fixture([vec![ids.clone()], vec![ids.clone()]], 0, true).await;
+        fixture.router.client =
+            crate::lingjing_forward::observe_client(Client::builder().no_proxy())
+                .build()
+                .unwrap();
+        fixture.router.retry_config.max_retries = 1;
+        fixture.fail_first.store(true, Ordering::SeqCst);
+        let req: CompletionRequest = serde_json::from_value(serde_json::json!({
+            "model":"model","prompt":ids
+        }))
+        .unwrap();
+        let response = fixture
+            .router
+            .route_typed_request(None, &req, "/v1/completions", None)
+            .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let dispatches: Vec<usize> = fixture
+            .calls
+            .lock()
+            .iter()
+            .filter(|(_, path, _)| path == "/v1/completions")
+            .map(|(worker, _, _)| *worker)
+            .collect();
+        assert_eq!(dispatches, vec![0]);
+        assert_eq!(fixture.workers[0].load(), 1);
+        assert_eq!(fixture.workers[1].load(), 0);
     }
 
     async fn selected_http_worker(response: Response) -> usize {
@@ -6700,6 +6782,8 @@ mod tests {
             api_key: None,
             client: Client::new(),
             retry_config: RetryConfig::default(),
+            request_timeout: Duration::from_secs(30),
+            connect_failover: true,
             circuit_breaker_config: CircuitBreakerConfig::default(),
             health_config: HealthConfig::default(),
             frontend: crate::backend::EngineFrontend::new(),
@@ -6734,6 +6818,8 @@ mod tests {
             api_key: None,
             client: Client::new(),
             retry_config: RetryConfig::default(),
+            request_timeout: Duration::from_secs(30),
+            connect_failover: true,
             circuit_breaker_config: CircuitBreakerConfig::default(),
             health_config: HealthConfig::default(),
             frontend: crate::backend::EngineFrontend::new(),
@@ -7528,6 +7614,7 @@ mod tests {
                     load,
                     prepared: None,
                     request_body: None,
+                    timeout: None,
                 },
                 None,
             )
@@ -7712,6 +7799,7 @@ mod tests {
                         load,
                         prepared: None,
                         request_body: None,
+                        timeout: None,
                     },
                     None,
                 )
@@ -8389,6 +8477,8 @@ mod tests {
             api_key: None,
             client: Client::new(),
             retry_config: RetryConfig::default(),
+            request_timeout: Duration::from_secs(30),
+            connect_failover: true,
             circuit_breaker_config: CircuitBreakerConfig::default(),
             health_config: HealthConfig::default(),
             frontend: crate::backend::EngineFrontend::new(),
