@@ -1963,6 +1963,7 @@ impl Router {
 
         // KV-aware retries may bypass a target without rewriting its binding.
         let failed_workers = Mutex::new(Vec::new());
+        let recovering = std::sync::atomic::AtomicBool::new(false);
         let (declared_lora, cache_salt) = typed_req.cache_identity();
         let cache_read_fallback =
             kv_aware_ops(self.policy_for_model(model_id).as_ref()).and_then(|_| match completion {
@@ -1993,9 +1994,10 @@ impl Router {
 
         let http_inputs = &http_inputs;
         let failed_workers = &failed_workers;
+        let recovering = &recovering;
         let affinity_key = &affinity_key;
         let arrival = &arrival;
-        let response = RetryExecutor::execute_response_with_retry(
+        let mut response = RetryExecutor::execute_response_with_retry(
             &self.retry_config,
             // operation per attempt
             |attempt: u32| async move {
@@ -2190,7 +2192,7 @@ impl Router {
                     headers.insert("x-request-id", id);
                     Some(headers)
                 });
-                let response = self
+                let mut response = self
                     .send_typed_request(
                         typed_req,
                         TypedDispatch {
@@ -2215,14 +2217,37 @@ impl Router {
                 if was_available != worker.is_available() {
                     self.worker_registry.notify_worker_state_change();
                 }
-                if is_retryable_status(status) && kv_ops.is_some() {
+                if let Some(failure) = response.extensions().get::<crate::lingjing_forward::TransportFailure>().copied() {
+                    // Recovery is only safe with connector evidence, once, and
+                    // without a scheduler-pinned target. All ranks at the same
+                    // endpoint share the failed connector.
+                    if failure == crate::lingjing_forward::TransportFailure::BeforeSend
+                        && attempt == 0 && kv_ops.is_some() && program_completion.is_none()
+                    {
+                        recovering.store(true, std::sync::atomic::Ordering::Relaxed);
+                        failed_workers.lock().extend(workers.iter()
+                            .filter(|candidate| candidate.base_url() == worker.base_url())
+                            .map(|candidate| candidate.url().to_string()));
+                    } else {
+                        response.extensions_mut().insert(crate::lingjing_forward::TransportFailure::DeliveryUnknown);
+                    }
+                } else if is_retryable_status(status) && kv_ops.is_some() {
                     failed_workers.lock().push(worker.url().to_string());
                 }
 
                 response
             },
             // should_retry predicate
-            |res, _attempt| is_retryable_status(res.status()),
+            |res, attempt| {
+                if attempt > 0 && recovering.load(std::sync::atomic::Ordering::Relaxed) {
+                    return false;
+                }
+                match res.extensions().get::<crate::lingjing_forward::TransportFailure>() {
+                    Some(crate::lingjing_forward::TransportFailure::BeforeSend) => attempt == 0,
+                    Some(crate::lingjing_forward::TransportFailure::DeliveryUnknown) => false,
+                    None => is_retryable_status(res.status()),
+                }
+            },
             // on_backoff hook
             |delay, attempt| {
                 RouterMetrics::record_retry(route);
@@ -2233,6 +2258,9 @@ impl Router {
         )
         .await;
 
+        response
+            .extensions_mut()
+            .remove::<crate::lingjing_forward::TransportFailure>();
         if response.status().is_success() {
             let duration = start.elapsed();
             RouterMetrics::record_request(route);
@@ -2521,7 +2549,7 @@ impl Router {
         let stages_on = crate::backend::stages_enabled();
 
         let t_send = Instant::now();
-        let res = match otel_http::send_client_request(
+        let res = match crate::lingjing_forward::send(otel_http::send_client_request(
             request_builder,
             headers,
             ClientRequestOptions {
@@ -2530,21 +2558,21 @@ impl Router {
                 route: Some(route),
                 request_phase: Some("inference"),
             },
-        )
+        ))
         .await
         {
             Ok(res) => res,
-            Err(e) => {
+            Err((e, failure)) => {
                 error!(
                     "Failed to send typed request worker_url={} route={} error={}",
-                    worker_url, route, e
+                    worker_url,
+                    route,
+                    e.without_url()
                 );
-
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("Request failed: {}", e),
-                )
-                    .into_response();
+                let mut response =
+                    (StatusCode::INTERNAL_SERVER_ERROR, "Worker request failed").into_response();
+                response.extensions_mut().insert(failure);
+                return response;
             }
         };
 
@@ -2563,11 +2591,15 @@ impl Router {
             if let Some(completion) = &program_completion {
                 completion.finish(false);
             }
-            return (
+            let mut response = (
                 StatusCode::BAD_GATEWAY,
                 "upstream ignored Accept-Encoding: identity for an observed SSE stream",
             )
                 .into_response();
+            response
+                .extensions_mut()
+                .insert(crate::lingjing_forward::TransportFailure::DeliveryUnknown);
+            return response;
         }
 
         if !is_stream {
@@ -2592,7 +2624,12 @@ impl Router {
                 }
                 Err(e) => {
                     let error_msg = format!("Failed to get response body: {}", e);
-                    (StatusCode::INTERNAL_SERVER_ERROR, error_msg).into_response()
+                    let mut response =
+                        (StatusCode::INTERNAL_SERVER_ERROR, error_msg).into_response();
+                    response
+                        .extensions_mut()
+                        .insert(crate::lingjing_forward::TransportFailure::DeliveryUnknown);
+                    response
                 }
             };
 
@@ -5676,6 +5713,135 @@ mod tests {
             calls,
             loads,
             fail_first,
+        }
+    }
+
+    #[tokio::test]
+    async fn lingjing_kv_connector_failover_and_unknown_delivery() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for mode in [
+            "refused",
+            "after_send",
+            "timeout",
+            "truncated_body",
+            "partial_sse",
+        ] {
+            let ids: Vec<u32> = (0..6).collect();
+            let mut fixture =
+                http_kv_fixture([vec![ids.clone()], vec![ids.clone()]], 0, true).await;
+            fixture.router.client =
+                crate::lingjing_forward::observe_client(Client::builder().no_proxy())
+                    .timeout(Duration::from_millis(750))
+                    .build()
+                    .unwrap();
+            fixture.router.retry_config = RetryConfig {
+                max_retries: 4,
+                initial_backoff_ms: 0,
+                max_backoff_ms: 0,
+                jitter_factor: 0.0,
+                ..Default::default()
+            };
+            fixture.servers[0].abort();
+            let _ = (&mut fixture.servers[0]).await;
+            let received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let fault = if mode == "refused" {
+                None
+            } else {
+                let address = fixture.workers[0]
+                    .base_url()
+                    .strip_prefix("http://")
+                    .unwrap();
+                let listener = tokio::net::TcpListener::bind(address).await.unwrap();
+                let received = received.clone();
+                Some(tokio::spawn(async move {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut buf = Vec::new();
+                    loop {
+                        let mut chunk = [0u8; 1024];
+                        let n = socket.read(&mut chunk).await.unwrap();
+                        assert!(n > 0);
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(end) = buf.windows(4).position(|p| p == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&buf[..end]);
+                            let len: usize = head
+                                .lines()
+                                .find_map(|line| {
+                                    let (key, value) = line.split_once(':')?;
+                                    key.eq_ignore_ascii_case("content-length")
+                                        .then(|| value.trim().parse().unwrap())
+                                })
+                                .unwrap();
+                            if buf.len() >= end + 4 + len {
+                                break;
+                            }
+                        }
+                    }
+                    received.fetch_add(1, Ordering::SeqCst);
+                    match mode {
+                        "timeout" => tokio::time::sleep(Duration::from_secs(1)).await,
+                        "truncated_body" => socket
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{}",
+                            )
+                            .await
+                            .unwrap(),
+                        "partial_sse" => {
+                            socket
+                                .write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 100\r\nConnection: close\r\n\r\ndata: {}\n\n",
+                                )
+                                .await
+                                .unwrap();
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                        _ => {}
+                    }
+                    let _ = socket.shutdown().await;
+                }))
+            };
+            let req: CompletionRequest = serde_json::from_value(serde_json::json!({
+                "model":"model", "prompt": ids, "stream": mode == "partial_sse"
+            }))
+            .unwrap();
+            let response = fixture
+                .router
+                .route_typed_request(None, &req, "/v1/completions", None)
+                .await;
+            if mode == "refused" {
+                assert_eq!(selected_http_worker(response).await, 1);
+                assert_eq!(
+                    fixture
+                        .calls
+                        .lock()
+                        .iter()
+                        .filter(|(_, path, _)| path == "/v1/completions")
+                        .count(),
+                    1
+                );
+            } else {
+                if mode == "partial_sse" {
+                    assert_eq!(response.status(), StatusCode::OK);
+                    let _ = to_bytes(response.into_body(), 4096).await;
+                } else {
+                    assert_eq!(
+                        response.status(),
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "{mode}"
+                    );
+                }
+                fault.unwrap().await.unwrap();
+                assert_eq!(received.load(Ordering::SeqCst), 1, "{mode}");
+                assert!(
+                    fixture
+                        .calls
+                        .lock()
+                        .iter()
+                        .all(|(_, path, _)| path != "/v1/completions"),
+                    "{mode}: duplicated dispatch"
+                );
+            }
+            assert_eq!(fixture.workers[0].load(), 1, "{mode}");
+            assert_eq!(fixture.workers[1].load(), 0, "{mode}");
         }
     }
 
