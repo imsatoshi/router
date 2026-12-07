@@ -1232,7 +1232,7 @@ fn spec_tools_to_upstream(request: &ChatCompletionRequest) -> Result<Vec<ChatToo
                 name: tool.function.name.clone(),
                 description: tool.function.description.clone(),
                 parameters: tool.function.parameters.clone(),
-                strict: None,
+                strict: tool.function.strict,
             })
         })
         .collect()
