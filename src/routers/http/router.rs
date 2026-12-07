@@ -6094,15 +6094,21 @@ mod tests {
     async fn lingjing_chat_extensions_survive_render_and_worker_dispatch() {
         let ids = vec![1, 2, 3, 4, 5, 6];
         let fixture = http_kv_fixture([vec![ids.clone()], vec![ids]], 0, true).await;
-        for stream in [false, true] {
-            let body = serde_json::json!({
+        for (stream, unknown_part) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut body = serde_json::json!({
                 "messages":[{"role":"user","vendor_field":{"x":1},
-                   "content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral"}},
-                              {"type":"future_part","payload":[1,2]}]}],
+                   "content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral"}}]}],
                 "tools":[{"type":"function","vendor_tool":[1,2],"cache_control":{"type":"ephemeral"},
                    "function":{"name":"f","parameters":{"type":"object"},"strict":true,"vendor_function":{"x":1}}}],
                 "stream":stream
             });
+            if unknown_part {
+                body["messages"][0]["content"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(serde_json::json!({"type":"future_part","payload":[1,2]}));
+            }
+            fixture.calls.lock().clear();
             let request: ChatCompletionRequest = serde_json::from_value(body.clone()).unwrap();
             selected_http_worker(
                 fixture
@@ -6112,12 +6118,23 @@ mod tests {
             )
             .await;
             let calls = fixture.calls.lock();
-            assert!(calls
-                .iter()
-                .rev()
-                .take(3)
-                .any(|(_, path, _)| path.ends_with("/render")));
-            for (_, _, payload) in calls.iter().rev().take(3) {
+            // Unknown multimodal identity must stay opaque and earn no cache
+            // credit. Forward it untouched rather than route on guessed tokens.
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|(_, path, _)| path.ends_with("/render"))
+                    .count(),
+                if unknown_part { 0 } else { 2 }
+            );
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|(_, path, _)| path == "/v1/chat/completions")
+                    .count(),
+                1
+            );
+            for (_, _, payload) in calls.iter() {
                 assert_eq!(payload["messages"], body["messages"]);
                 assert_eq!(payload["tools"], body["tools"]);
             }
