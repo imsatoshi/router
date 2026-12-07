@@ -205,14 +205,22 @@ impl crate::policies::TieredMatchProvider for SourceBinding {
                 let Some(state) = view.stream(&self.owner) else {
                     return false;
                 };
-                state.visible()
-                    && state.complete_history
-                    && state.phase
-                        == crate::kv_index::storage::source_transaction::StreamPhase::Live
-                    && self
-                        .groups
-                        .iter()
-                        .all(|group| !view.contains_any(&self.owner, group.group_idx, None, &keys))
+                let visible = state.visible();
+                let complete = state.complete_history;
+                let live =
+                    state.phase == crate::kv_index::storage::source_transaction::StreamPhase::Live;
+                let no_groups = self
+                    .groups
+                    .iter()
+                    .all(|group| !view.contains_any(&self.owner, group.group_idx, None, &keys));
+                tracing::debug!(
+                    visible,
+                    complete,
+                    live,
+                    no_groups,
+                    "lingjing admission source proof"
+                );
+                visible && complete && live && no_groups
             })
             .unwrap_or(false)
     }

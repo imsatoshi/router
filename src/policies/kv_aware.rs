@@ -2227,6 +2227,7 @@ impl KvAwarePolicy {
             || !eligibility
                 .is_some_and(|mask| mask.len() == workers.len() && mask.iter().all(|&ok| ok))
         {
+            tracing::debug!(eligible = ?eligibility, "lingjing admission identity not verified");
             return false;
         }
         let has_binding = || {
@@ -2241,6 +2242,7 @@ impl KvAwarePolicy {
         let bindings = {
             let _guard = self.selection_lock.lock();
             if workers.is_empty() || has_binding() {
+                tracing::debug!("lingjing admission no workers or live affinity");
                 return false;
             }
             let Some(bindings) = workers
@@ -2263,6 +2265,7 @@ impl KvAwarePolicy {
             }
             let prompts = tokens.prompts_for(worker.as_ref());
             let Some(ids) = prompts.single() else {
+                tracing::debug!("lingjing admission exact single prompt missing");
                 return false;
             };
             binding.cache_key.is_some()
