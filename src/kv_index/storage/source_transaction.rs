@@ -236,6 +236,7 @@ pub(crate) struct StreamState {
     pub(crate) lease_id: u64,
     pub(crate) phase: StreamPhase,
     pub(crate) root_verified: bool,
+    pub(crate) complete_history: bool,
     pub(crate) rejection_reported: bool,
 }
 
@@ -263,6 +264,7 @@ impl StreamState {
             lease_id: 0,
             phase: StreamPhase::Retired,
             root_verified: false,
+            complete_history: false,
             rejection_reported: false,
         }
     }
@@ -297,6 +299,7 @@ impl StreamState {
         self.bump_generation();
         self.next_seq = next_seq;
         self.root_verified = false;
+        self.complete_history = visible || next_seq == Some(0);
         self.phase = if visible {
             StreamPhase::Live
         } else if next_seq.is_some() {

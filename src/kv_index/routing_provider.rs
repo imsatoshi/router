@@ -51,6 +51,12 @@ pub trait TieredMatchProvider: Send + Sync {
         self.matches(tokens, block_size, lora_name, dp_rank)
     }
 
+    /// A negative admission decision needs complete, live history, unlike
+    /// optimistic routing credit. Providers without this proof fail open.
+    fn confirms_cold(&self, _tokens: &[u32], _rank: u32) -> bool {
+        false
+    }
+
     /// Group restore evidence belongs to one target; dense lookups cover all targets.
     fn target_scoped(&self) -> bool {
         false
@@ -177,6 +183,40 @@ impl PlacementEvidence {
 }
 
 impl crate::policies::TieredMatchProvider for SourceBinding {
+    fn confirms_cold(&self, tokens: &[u32], rank: u32) -> bool {
+        if rank != self.target.dp_rank
+            || tokens.is_empty()
+            || self
+                .binding
+                .as_ref()
+                .is_some_and(|lease| !lease.is_active())
+        {
+            return false;
+        }
+        let keys = self.keys.generate_block_keys(tokens);
+        if keys.is_empty() {
+            return false;
+        }
+        // No matched page in any group is sufficient (but deliberately not
+        // necessary) for a cold request. Partial/replay-only evidence cannot
+        // prove absence and must never reject a continuation.
+        self.index
+            .with_source_snapshot(&self.target, |view| {
+                let Some(state) = view.stream(&self.owner) else {
+                    return false;
+                };
+                state.visible()
+                    && state.complete_history
+                    && state.phase
+                        == crate::kv_index::storage::source_transaction::StreamPhase::Live
+                    && self
+                        .groups
+                        .iter()
+                        .all(|group| !view.contains_any(&self.owner, group.group_idx, None, &keys))
+            })
+            .unwrap_or(false)
+    }
+
     fn shared_prefix_lookup(&self, rank: u32) -> Option<SharedPrefixLookup> {
         (rank == self.target.dp_rank
             && self.plain_attention_match()

@@ -2032,3 +2032,34 @@ fn another_dp_rank_never_answers_for_this_rank() {
     assert!(!TieredMatchProvider::matches(&index, &prompt(), 528, None, 0).is_empty());
     assert!(TieredMatchProvider::matches(&index, &prompt(), 528, None, 1).is_empty());
 }
+
+#[test]
+fn lingjing_admission_cold_requires_complete_live_history() {
+    use crate::kv_index::source::test_support::{full_binding, warm_full};
+    use crate::policies::TieredMatchProvider;
+    let index = full_binding(target(), 16);
+    let tokens: Vec<u32> = (0..33).collect();
+    assert!(!index.confirms_cold(&tokens, 0));
+    index.begin_replay(8);
+    index.finish_replay(8).unwrap();
+    assert!(
+        !index.confirms_cold(&tokens, 0),
+        "partial history is not absence proof"
+    );
+    let clear = event_batch(vec![KVEvent::AllBlocksCleared(Default::default())]);
+    index.apply_batch(8, &clear).unwrap();
+    assert!(index.confirms_cold(&tokens, 0));
+    assert!(!index.confirms_cold(&tokens, 1));
+    warm_full(&index, 9, &tokens[..32]);
+    assert!(!index.confirms_cold(&tokens, 0));
+    let cold: Vec<u32> = (100..133).collect();
+    assert!(index.confirms_cold(&cold, 0));
+    index.apply_batch(10, &clear).unwrap();
+    assert!(index.confirms_cold(&tokens, 0));
+    index.begin_replay(0);
+    assert!(!index.confirms_cold(&tokens, 0));
+    index.finish_replay(0).unwrap();
+    assert!(index.confirms_cold(&tokens, 0));
+    index.invalidate();
+    assert!(!index.confirms_cold(&tokens, 0));
+}
