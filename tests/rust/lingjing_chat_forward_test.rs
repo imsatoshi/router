@@ -16,3 +16,16 @@ fn lingjing_chat_message_wire_roundtrip() {
     let observed: Value = serde_json::to_value(typed).unwrap();
     assert_eq!(observed["messages"], sent["messages"]);
 }
+
+#[test]
+fn lingjing_chat_tool_wire_roundtrip() {
+    let sent = json!({"messages":[{"role":"user","content":"hi"}],"tools":[
+        {"type":"function","cache_control":{"type":"ephemeral"},"vendor_tool":[1,2],
+         "function":{"name":"weather","parameters":{"type":"object"},"strict":true,
+                     "vendor_function":{"version":2}}},
+        {"type":"function","function":{"name":"clock","parameters":{},"strict":false}}
+    ]});
+    let typed: ChatCompletionRequest = serde_json::from_value(sent.clone()).unwrap();
+    let observed = serde_json::to_value(typed).unwrap();
+    assert_eq!(observed["tools"], sent["tools"]);
+}
