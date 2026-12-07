@@ -23,7 +23,6 @@ use crate::core::{
 use crate::kv_index::discovery::inferred_lora_name;
 use crate::metrics::RouterMetrics;
 use crate::otel_http::{self, ClientRequestOptions};
-#[cfg(all(test, feature = "cpu", feature = "ready"))]
 use crate::policies::kv_aware_policy;
 use crate::policies::KvRequestTokens;
 use crate::policies::{
@@ -273,6 +272,9 @@ fn hold_request_load_with_output_frame(
     };
     Response::from_parts(parts, Body::from_stream(stream))
 }
+
+#[derive(Clone, Copy)]
+struct AdmissionRejected;
 
 struct TypedDispatch<'a> {
     headers: Option<&'a HeaderMap>,
@@ -2101,6 +2103,33 @@ impl Router {
                         .map(KvRequestTokens::PerWorker)
                         .unwrap_or(KvRequestTokens::Shared(None))
                 };
+                if attempt == 0 && self.program_scheduler.is_none()
+                    && pool == Some(crate::backend::WorkerPoolKind::Http)
+                    && headers.and_then(|h| h.get("x-lingjing-admission"))
+                        .is_some_and(|value| value.as_bytes() == b"reject-if-saturated")
+                {
+                    let state = crate::lingjing_load::state();
+                    let cold = state.is_some_and(|state| {
+                        state.all_fresh_saturated(&self.worker_registry)
+                            && kv_aware_policy(policy.as_ref()).is_some_and(|kv| {
+                                let eligibility = self.kv_placement_eligibility(
+                                    &workers, typed_req.get_model(), lora_name, cache_read_fallback.is_some());
+                                kv.confirms_cold_request(&workers, request_tokens, eligibility.as_deref(),
+                                    lora_name, cache_salt, affinity_key.as_ref())
+                            })
+                            && state.all_fresh_saturated(&self.worker_registry)
+                    });
+                    let reject = cold && state.is_some_and(|state| state.config().reject_header);
+                    let result = if reject { "rejected_saturated" } else if cold { "would_reject" } else { "admitted_header" };
+                    metrics::counter!("vllm_router_lingjing_admission_total", "result" => result).increment(1);
+                    if reject {
+                        let mut response = (StatusCode::SERVICE_UNAVAILABLE, "All replicas saturated").into_response();
+                        response.headers_mut().insert("x-lingjing-reject", HeaderValue::from_static("saturated"));
+                        response.headers_mut().insert("retry-after", HeaderValue::from_static("1"));
+                        response.extensions_mut().insert(AdmissionRejected);
+                        return response;
+                    }
+                }
                 let selected_worker = if let Some(target) = forced_worker_url {
                     let worker = self
                         .worker_registry
@@ -2239,6 +2268,9 @@ impl Router {
             },
             // should_retry predicate
             |res, attempt| {
+                if res.extensions().get::<AdmissionRejected>().is_some() {
+                    return false;
+                }
                 if attempt > 0 && recovering.load(std::sync::atomic::Ordering::Relaxed) {
                     return false;
                 }
@@ -2258,6 +2290,7 @@ impl Router {
         )
         .await;
 
+        response.extensions_mut().remove::<AdmissionRejected>();
         response
             .extensions_mut()
             .remove::<crate::lingjing_forward::TransportFailure>();

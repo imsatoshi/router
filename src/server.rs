@@ -78,12 +78,23 @@ impl AppContext {
         let rate_limit_tokens = rate_limit_tokens_per_second.unwrap_or(max_concurrent_requests);
         let rate_limiter = Arc::new(TokenBucket::new(max_concurrent_requests, rate_limit_tokens));
 
-        // The KV policy has no pre-dispatch cache-miss proof for 0007. Reject
-        // unsupported activation at startup rather than silently changing it.
-        if std::env::var("LINGJING_LOAD_REJECT_HEADER")
-            .is_ok_and(|v| matches!(v.trim(), "1" | "true"))
+        let load_config = crate::lingjing_load::Config::from_env();
+        if load_config.reject_header
+            && (load_config.interval_ms == 0
+                || router_config.program_scheduling.is_some()
+                || !matches!(
+                    &router_config.mode,
+                    crate::config::RoutingMode::Regular { .. }
+                )
+                || !matches!(
+                    &router_config.policy,
+                    crate::config::PolicyConfig::KvAware { .. }
+                ))
         {
-            return Err("LINGJING_LOAD_REJECT_HEADER is not supported in the v0.1.18 port".into());
+            return Err(
+                "LINGJING_LOAD_REJECT_HEADER requires an enabled sampler and regular kv_aware"
+                    .into(),
+            );
         }
         let worker_registry = Arc::new(WorkerRegistry::new());
         // Optional Lingjing bounded affinity is colocated-only; upstream TTL

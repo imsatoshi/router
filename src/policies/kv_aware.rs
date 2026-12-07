@@ -2014,6 +2014,77 @@ impl KvAwarePolicy {
         }
     }
 
+    /// Admission is read-only: no reservation, no table mutation and no
+    /// fallback from unknown tokens, unsupported cache identity or partial history.
+    pub(crate) fn confirms_cold_request(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        tokens: KvRequestTokens<'_>,
+        eligibility: Option<&[bool]>,
+        lora_name: Option<&str>,
+        cache_salt: Option<&str>,
+        affinity: Option<&AffinityKey>,
+    ) -> bool {
+        if lora_name.is_some()
+            || cache_salt.is_some_and(|salt| !salt.is_empty())
+            || !eligibility
+                .is_some_and(|mask| mask.len() == workers.len() && mask.iter().all(|&ok| ok))
+        {
+            return false;
+        }
+        let has_binding = || {
+            affinity.is_some_and(|key| {
+                self.affinity
+                    .records
+                    .lock()
+                    .peek(&key.scoped_digest(lora_name, cache_salt))
+                    .is_some_and(|record| !record.is_expired(Instant::now()))
+            })
+        };
+        let bindings = {
+            let _guard = self.selection_lock.lock();
+            if workers.is_empty() || has_binding() {
+                return false;
+            }
+            let Some(bindings) = workers
+                .iter()
+                .map(|worker| {
+                    self.targets
+                        .get(worker.url())
+                        .map(|binding| binding.value().clone())
+                })
+                .collect::<Option<Vec<_>>>()
+            else {
+                return false;
+            };
+            bindings
+        };
+        // Index/source locks must not be taken under the policy selection lock.
+        let all_cold = workers.iter().zip(&bindings).all(|(worker, binding)| {
+            if !worker.is_available() || tokens.image_for(worker.as_ref()).is_some() {
+                return false;
+            }
+            let prompts = tokens.prompts_for(worker.as_ref());
+            let Some(ids) = prompts.single() else {
+                return false;
+            };
+            binding.cache_key.is_some()
+                && binding.matches.confirms_cold(ids, binding.target.dp_rank)
+        });
+        if !all_cold {
+            return false;
+        }
+        let _guard = self.selection_lock.lock();
+        !has_binding()
+            && workers.iter().zip(&bindings).all(|(worker, prepared)| {
+                worker.is_available()
+                    && self
+                        .targets
+                        .get(worker.url())
+                        .is_some_and(|binding| binding.generation == prepared.generation)
+            })
+    }
+
     /// Every candidate must be eligible for a shared Decode credit estimate.
     pub(crate) fn all_candidates_priceable(
         request_cacheable: bool,

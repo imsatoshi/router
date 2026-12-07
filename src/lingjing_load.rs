@@ -47,6 +47,7 @@ pub struct Config {
     /// 0 = unknown.
     pub max_num_seqs: usize,
     pub avoid_saturated: bool,
+    pub reject_header: bool,
 }
 
 impl Default for Config {
@@ -57,6 +58,7 @@ impl Default for Config {
             sat_waiting: 0,
             max_num_seqs: 0,
             avoid_saturated: false,
+            reject_header: false,
         }
     }
 }
@@ -92,6 +94,7 @@ impl Config {
             sat_waiting: var("LINGJING_SAT_WAITING").unwrap_or(d.sat_waiting),
             max_num_seqs: var("LINGJING_MAX_NUM_SEQS").unwrap_or(d.max_num_seqs),
             avoid_saturated: flag("LINGJING_LOAD_AVOID_SATURATED"),
+            reject_header: flag("LINGJING_LOAD_REJECT_HEADER"),
         }
     }
 
@@ -282,7 +285,22 @@ impl LoadState {
             .is_some_and(|r| r.saturated && r.fresh(Instant::now(), self.cfg.fresh_window()))
     }
 
-    /// lingjing 0007: every available replica is fresh and saturated. A stale or never-sampled
+    /// Every available replica must be both freshly sampled and saturated.
+    pub(crate) fn all_fresh_saturated(&self, registry: &WorkerRegistry) -> bool {
+        let available: Vec<_> = http_workers(registry)
+            .into_iter()
+            .filter(|w| w.is_available())
+            .collect();
+        let now = Instant::now();
+        let replicas = self.replicas.lock().unwrap_or_else(|e| e.into_inner());
+        !available.is_empty()
+            && available.iter().all(|worker| {
+                replicas
+                    .get(worker.url())
+                    .is_some_and(|r| r.saturated && r.fresh(now, self.cfg.fresh_window()))
+            })
+    }
+
     /// The `/lingjing/load` document.
     pub fn summary(&self, registry: &WorkerRegistry) -> Value {
         let now = Instant::now();
@@ -643,6 +661,30 @@ mod tests {
             "router in-flight >= max_num_seqs"
         );
         assert_eq!(replica(&s, &a.url)["router_inflight"], 2);
+    }
+
+    #[test]
+    fn admission_requires_nonempty_fresh_saturated_replicas() {
+        let registry = registry_with(&["http://a", "http://b"]);
+        let state = LoadState::new(Config::default());
+        assert!(!state.all_fresh_saturated(&registry));
+        let now = Instant::now();
+        for url in ["http://a", "http://b"] {
+            let mut r = Replica::default();
+            r.observe(now, Some(1), Some(9), Some(0.9), true);
+            r.observe(now, Some(1), Some(9), Some(0.9), true);
+            state.replicas.lock().unwrap().insert(url.into(), r);
+        }
+        assert!(state.all_fresh_saturated(&registry));
+        state
+            .replicas
+            .lock()
+            .unwrap()
+            .get_mut("http://a")
+            .unwrap()
+            .last_ok = Some(now - Duration::from_secs(10));
+        assert!(!state.all_fresh_saturated(&registry));
+        assert!(!state.all_fresh_saturated(&WorkerRegistry::new()));
     }
 
     #[test]

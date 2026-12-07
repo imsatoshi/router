@@ -209,6 +209,9 @@ impl SourceBinding {
             Ok(prepared) => prepared,
             Err(error) => return Self::fail(state, tx, &self.owner, error),
         };
+        // Ignored stores/removes may carry residency not represented by the
+        // local index. A positive hit remains useful, but absence is not proof.
+        let complete_batch = prepared.len() == batch.events.len();
         let mut proved_root = false;
         for event in prepared {
             // Keep observations before the root proof under the same source
@@ -240,9 +243,11 @@ impl SourceBinding {
                 return Self::fail(state, tx, &self.owner, error);
             }
             if clear {
+                state.complete_history = true;
                 state.bump_generation();
             }
         }
+        state.complete_history &= complete_batch;
         state.next_seq = Some(seq + 1);
         if proved_root && state.phase == StreamPhase::Live && !state.visible() {
             tx.resume_source(&self.target.instance_id, self.target.dp_rank);
