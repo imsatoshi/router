@@ -4,7 +4,7 @@
 /// `text`/`image_url` (vLLM's `audio_url`, `input_audio`, `video_url`) must be
 /// forwarded verbatim instead of being silently replaced with `""`.
 use serde_json::{json, Value};
-use vllm_router_rs::protocols::spec::{ChatCompletionRequest, ChatMessage, UserMessageContent};
+use vllm_router_rs::protocols::spec::{ChatCompletionRequest, UserMessageContent};
 
 fn parse_user_content(content: Value) -> UserMessageContent {
     let raw = json!({
@@ -19,10 +19,8 @@ fn parse_user_content(content: Value) -> UserMessageContent {
     let req: ChatCompletionRequest = serde_json::from_str(&raw).unwrap();
     req.messages
         .iter()
-        .find_map(|m| match m {
-            ChatMessage::User { content, .. } => Some(content.clone()),
-            _ => None,
-        })
+        .find(|m| m["role"] == "user")
+        .map(|m| serde_json::from_value(m["content"].clone()).unwrap())
         .expect("user message missing")
 }
 

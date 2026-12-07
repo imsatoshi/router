@@ -5327,15 +5327,14 @@ mod tests {
             serde_json::to_value(parsed.clone()).unwrap(),
             serde_json::to_value(&reparsed).unwrap()
         );
-        assert!(matches!(
-            &parsed.messages[3],
-            ChatMessage::Tool { content, .. } if content == &serde_json::json!({"ok": true})
-        ));
-        assert!(matches!(
-            &parsed.messages[5],
-            ChatMessage::Other(value)
-                if value == &serde_json::json!({"role": "developer", "content": "keep me", "extra": [1, 2]})
-        ));
+        assert_eq!(
+            parsed.messages[3]["content"],
+            serde_json::json!({"ok": true})
+        );
+        assert_eq!(
+            parsed.messages[5],
+            serde_json::json!({"role":"developer","content":"keep me","extra":[1,2]})
+        );
     }
 
     #[test]
