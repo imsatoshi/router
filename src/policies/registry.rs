@@ -49,7 +49,15 @@ impl PolicyRegistry {
         default_policy_config: PolicyConfig,
         affinity_ttl: Option<Duration>,
     ) -> Self {
-        let kv_affinity_table = Arc::new(KvAffinityTable::with_ttl(affinity_ttl));
+        Self::new_with_bounded_affinity(default_policy_config, affinity_ttl, None)
+    }
+
+    pub(crate) fn new_with_bounded_affinity(
+        default_policy_config: PolicyConfig,
+        affinity_ttl: Option<Duration>,
+        epsilon: Option<f64>,
+    ) -> Self {
+        let kv_affinity_table = Arc::new(KvAffinityTable::with_bound(affinity_ttl, epsilon));
         let default_policy =
             Self::create_policy_from_config(&default_policy_config, &kv_affinity_table);
 

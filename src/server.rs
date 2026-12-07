@@ -79,11 +79,38 @@ impl AppContext {
         let rate_limiter = Arc::new(TokenBucket::new(max_concurrent_requests, rate_limit_tokens));
 
         let worker_registry = Arc::new(WorkerRegistry::new());
-        let policy_registry = Arc::new(PolicyRegistry::new_with_affinity_ttl(
+        // Optional Lingjing bounded affinity is colocated-only; upstream TTL
+        // without this knob retains its original hard-affinity semantics.
+        let epsilon = match std::env::var("LINGJING_KV_AFFINITY_EPSILON") {
+            Ok(value) => {
+                let value: f64 = value
+                    .parse()
+                    .map_err(|_| "invalid LINGJING_KV_AFFINITY_EPSILON")?;
+                if !value.is_finite()
+                    || !(0.0..=100.0).contains(&value)
+                    || router_config.kv_aware_session_affinity_ttl_secs.is_none()
+                    || !matches!(
+                        &router_config.mode,
+                        crate::config::RoutingMode::Regular { .. }
+                    )
+                    || !matches!(
+                        &router_config.policy,
+                        crate::config::PolicyConfig::KvAware { .. }
+                    )
+                {
+                    return Err("LINGJING_KV_AFFINITY_EPSILON requires finite 0..=100, regular kv_aware and an affinity TTL".into());
+                }
+                Some(value)
+            }
+            Err(std::env::VarError::NotPresent) => None,
+            Err(_) => return Err("invalid LINGJING_KV_AFFINITY_EPSILON".into()),
+        };
+        let policy_registry = Arc::new(PolicyRegistry::new_with_bounded_affinity(
             router_config.policy.clone(),
             router_config
                 .kv_aware_session_affinity_ttl_secs
                 .map(std::time::Duration::from_secs),
+            epsilon,
         ));
 
         let router_manager = None;

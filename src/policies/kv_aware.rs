@@ -850,6 +850,7 @@ impl AffinityRecord {
 pub struct KvAffinityTable {
     records: Mutex<LruCache<[u8; 32], Arc<AffinityRecord>>>,
     ttl: Option<Duration>,
+    bounded_epsilon: Option<f64>,
 }
 
 impl KvAffinityTable {
@@ -858,11 +859,16 @@ impl KvAffinityTable {
     }
 
     pub(crate) fn with_ttl(ttl: Option<Duration>) -> Self {
+        Self::with_bound(ttl, None)
+    }
+
+    pub(crate) fn with_bound(ttl: Option<Duration>, bounded_epsilon: Option<f64>) -> Self {
         Self {
             records: Mutex::new(LruCache::new(
                 NonZeroUsize::new(KV_AFFINITY_MAX_RECORDS).expect("capacity is positive"),
             )),
             ttl,
+            bounded_epsilon,
         }
     }
 
@@ -1797,6 +1803,25 @@ impl KvAwarePolicy {
                 .as_ref()
                 .and_then(|record| self.affinity_position(&plan, record));
             let bound_position = affinity_position.filter(|&position| !excluded(position));
+            // A bound session is free to move only when another eligible worker is
+            // materially cheaper. The one-input floor prevents near-zero warm
+            // costs from turning tiny differences into unlimited churn.
+            let overflow = bound_position.is_some_and(|position| {
+                self.affinity.bounded_epsilon.is_some_and(|epsilon| {
+                    if !plan.has_tokens {
+                        return false;
+                    }
+                    let cheapest = costs
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| !excluded(*i))
+                        .map(|(_, c)| *c)
+                        .fold(f64::INFINITY, f64::min);
+                    let floor = plan.input_tokens[position] as f64;
+                    costs[position] > cheapest + epsilon * cheapest.max(floor)
+                })
+            });
+            let bound_position = bound_position.filter(|_| !overflow);
             let used_binding = bound_position.is_some();
             let (position, mut record) = match bound_position {
                 Some(position) => (position, acquired),
@@ -1839,7 +1864,7 @@ impl KvAwarePolicy {
             };
             // Retry exclusions preserve a valid binding. Bind a new target
             // only once the selected placement is ready to commit.
-            if affinity_position.is_none() && binding.generation != 0 {
+            if (affinity_position.is_none() || overflow) && binding.generation != 0 {
                 record = digest.and_then(|digest| {
                     self.affinity
                         .bind(digest, target.clone(), binding.generation)
@@ -1847,6 +1872,8 @@ impl KvAwarePolicy {
             }
             let outcome = if used_binding {
                 "sticky_hit"
+            } else if overflow {
+                "bounded_overflow"
             } else if attempt == 3 && pin_failed {
                 "placement_pin_failed"
             } else if attempt == 3 {
@@ -2336,6 +2363,11 @@ impl KvAwareOps for KvAwarePolicy {
         cache_salt: Option<&str>,
         affinity_key: &AffinityKey,
     ) -> bool {
+        // The HTTP caller treats this as permission to skip render. Bounded
+        // placement must price every continuation from real prepared tokens.
+        if self.affinity.bounded_epsilon.is_some() {
+            return false;
+        }
         let _guard = self.selection_lock.lock();
         let records = self.affinity.records.lock();
         let record = records.peek(&affinity_key.scoped_digest(lora_name, cache_salt));
@@ -4282,6 +4314,42 @@ mod tests {
             .unwrap();
         assert_eq!(unkeyed.worker_index, other.worker_index);
         release_receipt(&workers, &unkeyed);
+    }
+
+    #[test]
+    fn bounded_affinity_keeps_small_difference_and_rebinds_on_overload() {
+        let policy = KvAwarePolicy::default().with_shared_affinity(Arc::new(
+            KvAffinityTable::with_bound(Some(Duration::from_secs(1800)), Some(1.0)),
+        ));
+        let workers = registered_worker_pair(&policy);
+        let key = affinity_key("bounded");
+        let prompt: Vec<u32> = (0..64).collect();
+        let select = || {
+            policy
+                .select_worker_with_receipt(&workers, Some(&prompt), None, None, Some(&key), &[])
+                .unwrap()
+        };
+        let first = select();
+        let original = first.worker_index;
+        release_receipt(&workers, &first);
+        assert!(
+            !policy.has_affinity(&workers, None, None, &key),
+            "bounded mode must render"
+        );
+        workers[original].increment_load();
+        let near = select();
+        assert_eq!(near.worker_index, original);
+        release_receipt(&workers, &near);
+        workers[original].increment_load();
+        let moved = select();
+        assert_ne!(moved.worker_index, original);
+        let new = moved.worker_index;
+        release_receipt(&workers, &moved);
+        workers[original].decrement_load();
+        workers[original].decrement_load();
+        let stable = select();
+        assert_eq!(stable.worker_index, new, "rebinding supplies hysteresis");
+        release_receipt(&workers, &stable);
     }
 
     #[test]
