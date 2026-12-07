@@ -985,7 +985,8 @@ impl VllmPDRouter {
 
     /// Generate vLLM-specific request ID with prefill/decode addressing
     fn generate_vllm_request_id(prefill_addr: &str, decode_addr: &str) -> String {
-        let uuid = Uuid::new_v4().to_string().replace('-', "");
+        let uuid = Uuid::new_v4().simple().to_string();
+        crate::lingjing_request_log::pd(prefill_addr, decode_addr, &uuid);
         format!(
             "___prefill_addr_{}___decode_addr_{}_{}",
             prefill_addr, decode_addr, uuid

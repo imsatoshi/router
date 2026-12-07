@@ -1999,6 +1999,7 @@ impl Router {
             &self.retry_config,
             // operation per attempt
             |attempt: u32| async move {
+                crate::lingjing_request_log::begin_attempt(attempt);
                 // Each backend attempt is a fresh scheduling arrival. The
                 // previous ProgramCompletion finishes exactly once before a
                 // retry invokes this closure again.
@@ -2172,17 +2173,28 @@ impl Router {
                     };
                     debug!(attempt, worker_url = worker.url(), target = %receipt.decision.target.instance_id, rank = receipt.decision.target.dp_rank, new_prefill_tokens = receipt.new_prefill_tokens, input_known = input_tokens.is_some(), input_tokens, "KV request selected");
                 }
+                crate::lingjing_request_log::worker(worker.url(), policy.name());
+                if program_completion.is_some() {
+                    crate::lingjing_request_log::policy_result("program_target");
+                }
                 let load = RequestLoadGuard::from_selection(
                     worker.clone(),
                     kv_receipt,
                     policy.tracks_request_load() || program_completion.is_some(),
                 );
 
+                let retry_headers = headers.filter(|_| attempt > 0).and_then(|headers| {
+                    let original = headers.get("x-request-id")?.to_str().ok()?;
+                    let id = HeaderValue::from_str(&format!("{original}-r{attempt}")).ok()?;
+                    let mut headers = headers.clone();
+                    headers.insert("x-request-id", id);
+                    Some(headers)
+                });
                 let response = self
                     .send_typed_request(
                         typed_req,
                         TypedDispatch {
-                            headers,
+                            headers: retry_headers.as_ref().or(headers),
                             route,
                             worker_url: worker.url(),
                             is_stream,
@@ -3804,6 +3816,7 @@ impl RouterTrait for Router {
             )
                 .into_response();
         };
+        crate::lingjing_request_log::worker(worker.url(), policy.name());
         let url = worker.endpoint_url(path);
 
         let load_tracked = policy.tracks_request_load() || program_completion.is_some();

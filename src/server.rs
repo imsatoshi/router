@@ -939,6 +939,10 @@ pub fn build_app_with_wasm_middleware(
         middleware::concurrency_limit_middleware,
     ));
 
+    let protected_routes = protected_routes.route_layer(axum::middleware::from_fn(
+        crate::lingjing_request_log::log_request,
+    ));
+
     let public_routes = Router::new()
         .route("/liveness", get(liveness))
         .route("/readiness", get(readiness))
@@ -973,7 +977,10 @@ pub fn build_app_with_wasm_middleware(
 
     // Choose fallback based on transparent proxy mode
     let base_app = if enable_transparent_proxy {
-        base_app.fallback(transparent_proxy_handler)
+        use axum::handler::Handler;
+        base_app.fallback(transparent_proxy_handler.layer(axum::middleware::from_fn(
+            crate::lingjing_request_log::log_request,
+        )))
     } else {
         base_app.fallback(sink_handler)
     };
