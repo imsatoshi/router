@@ -2112,8 +2112,19 @@ impl Router {
                     let cold = state.is_some_and(|state| {
                         state.all_fresh_saturated(&self.worker_registry)
                             && kv_aware_policy(policy.as_ref()).is_some_and(|kv| {
-                                let eligibility = self.kv_placement_eligibility(
-                                    &workers, typed_req.get_model(), lora_name, cache_read_fallback.is_some());
+                                // cache_eligible_workers returns None when every
+                                // worker's base model is verified. Distinguish that
+                                // fast path from absent supervisor/model evidence.
+                                let eligibility = self.kv_index_supervisor.as_ref()
+                                    .zip(typed_req.get_model())
+                                    .map(|(supervisor, model)| {
+                                        if lora_name.is_some() || cache_read_fallback.is_some() {
+                                            vec![false; workers.len()]
+                                        } else {
+                                            supervisor.cache_eligible_workers(&workers, model)
+                                                .unwrap_or_else(|| vec![true; workers.len()])
+                                        }
+                                    });
                                 kv.confirms_cold_request(&workers, request_tokens, eligibility.as_deref(),
                                     lora_name, cache_salt, affinity_key.as_ref())
                             })
