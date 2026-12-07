@@ -386,6 +386,18 @@ impl LayoutWorkerProvider {
 }
 
 impl crate::policies::TieredMatchProvider for LayoutWorkerProvider {
+    fn confirms_cold(&self, tokens: &[u32], rank: u32) -> bool {
+        let Some(index) = self.indexes.get(&rank) else {
+            return false;
+        };
+        // Use the same lifecycle and generation fences as positive credit.
+        self.lifecycle
+            .read_rank(index, None, Instant::now, || {
+                Some(index.confirms_cold(tokens, rank))
+            })
+            .unwrap_or(false)
+    }
+
     fn shared_prefix_lookup(&self, rank: u32) -> Option<crate::kv_index::SharedPrefixLookup> {
         self.indexes.get(&rank)?.shared_prefix_lookup(rank)
     }

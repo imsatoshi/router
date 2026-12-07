@@ -3114,3 +3114,35 @@ fn adapter_names_are_not_served_base_models() {
     assert!(worker_serves_base_model(&worker, "alias-a"));
     assert!(!worker_serves_base_model(&worker, "lora1"));
 }
+
+#[test]
+fn lingjing_admission_cold_proof_uses_provider_lifecycle() {
+    use crate::kv_index::source::test_support::{full_binding, warm_full};
+    use crate::policies::TieredMatchProvider;
+    let lifecycle = Arc::new(WorkerLifecycle::new(
+        Arc::new(AtomicBool::new(true)),
+        true,
+        None,
+    ));
+    let source = Arc::new(full_binding(
+        crate::kv_index::RoutableTarget {
+            instance_id: "admission".into(),
+            dp_rank: 0,
+        },
+        16,
+    ));
+    let provider = LayoutWorkerProvider {
+        indexes: [(0, source.clone())].into_iter().collect(),
+        lifecycle: lifecycle.clone(),
+    };
+    let tokens = vec![42; 33];
+    assert!(!provider.confirms_cold(&tokens, 0));
+    source.begin_empty(0);
+    assert!(provider.confirms_cold(&tokens, 0));
+    assert!(!provider.confirms_cold(&tokens, 1));
+    warm_full(&source, 0, &tokens[..32]);
+    assert!(!provider.confirms_cold(&tokens, 0));
+    assert!(provider.confirms_cold(&[43; 33], 0));
+    lifecycle.state.lock().trusted = false;
+    assert!(!provider.confirms_cold(&[43; 33], 0));
+}

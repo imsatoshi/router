@@ -2109,8 +2109,8 @@ impl Router {
                         .is_some_and(|value| value.as_bytes() == b"reject-if-saturated")
                 {
                     let state = crate::lingjing_load::state();
-                    let cold = state.is_some_and(|state| {
-                        state.all_fresh_saturated(&self.worker_registry)
+                    let saturated_before = state.is_some_and(|state| state.all_fresh_saturated(&self.worker_registry));
+                    let proof = saturated_before
                             && kv_aware_policy(policy.as_ref()).is_some_and(|kv| {
                                 // cache_eligible_workers returns None when every
                                 // worker's base model is verified. Distinguish that
@@ -2127,9 +2127,10 @@ impl Router {
                                     });
                                 kv.confirms_cold_request(&workers, request_tokens, eligibility.as_deref(),
                                     lora_name, cache_salt, affinity_key.as_ref())
-                            })
-                            && state.all_fresh_saturated(&self.worker_registry)
-                    });
+                            });
+                    let saturated_after = state.is_some_and(|state| state.all_fresh_saturated(&self.worker_registry));
+                    tracing::debug!(saturated_before, proof, saturated_after, "lingjing admission evidence");
+                    let cold = saturated_before && proof && saturated_after;
                     let reject = cold && state.is_some_and(|state| state.config().reject_header);
                     let result = if reject { "rejected_saturated" } else if cold { "would_reject" } else { "admitted_header" };
                     metrics::counter!("vllm_router_lingjing_admission_total", "result" => result).increment(1);
