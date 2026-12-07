@@ -85,7 +85,10 @@ pub struct PodInfo {
     pub is_ready: bool,
     pub pod_type: Option<PodType>,
     pub bootstrap_port: Option<u16>,
+    pub http_port: Option<u16>,
 }
+
+pub const HTTP_PORT_ANNOTATION: &str = "vllm.ai/http-port";
 
 impl PodInfo {
     /// Check if a pod matches any of the given selectors
@@ -190,6 +193,13 @@ impl PodInfo {
             None
         };
 
+        let http_port = pod
+            .metadata
+            .annotations
+            .as_ref()
+            .and_then(|annotations| annotations.get(HTTP_PORT_ANNOTATION))
+            .and_then(|port| port.parse::<u16>().ok())
+            .filter(|&port| port != 0);
         let namespace = pod.metadata.namespace.clone().unwrap_or_default();
         let uid = pod.metadata.uid.clone();
 
@@ -202,6 +212,7 @@ impl PodInfo {
             is_ready,
             pod_type,
             bootstrap_port,
+            http_port,
         })
     }
 
@@ -212,7 +223,10 @@ impl PodInfo {
 
     /// Generates a worker URL for this pod.
     pub fn worker_url(&self, port: u16) -> String {
-        format!("http://{}", SocketAddr::new(self.ip, port))
+        format!(
+            "http://{}",
+            SocketAddr::new(self.ip, self.http_port.unwrap_or(port))
+        )
     }
 
     /// Returns a namespace-qualified pod identity key of the form `namespace/name`.
@@ -748,6 +762,22 @@ mod tests {
     }
 
     #[test]
+    fn lingjing_http_port_annotation_overrides_discovery_port() {
+        let mut pod = create_pd_k8s_pod("p0", "10.20.10.3", "prefill", None);
+        for (value, expected) in [("7200", 7200), ("0", 8000), ("abc", 8000), ("70000", 8000)] {
+            pod.metadata
+                .annotations
+                .get_or_insert_with(Default::default)
+                .insert(HTTP_PORT_ANNOTATION.to_string(), value.to_string());
+            let info = PodInfo::from_pod(&pod, None).unwrap();
+            assert_eq!(
+                info.worker_url(8000),
+                format!("http://10.20.10.3:{expected}")
+            );
+        }
+    }
+
+    #[test]
     fn test_pod_info_should_include() {
         let config = create_pd_config();
 
@@ -954,6 +984,7 @@ mod tests {
             is_ready: true,
             pod_type: None,
             bootstrap_port: None,
+            http_port: None,
         };
         assert!(healthy_pod.is_healthy());
 
@@ -966,6 +997,7 @@ mod tests {
             is_ready: false,
             pod_type: None,
             bootstrap_port: None,
+            http_port: None,
         };
         assert!(!not_ready_pod.is_healthy());
 
@@ -978,6 +1010,7 @@ mod tests {
             is_ready: true,
             pod_type: None,
             bootstrap_port: None,
+            http_port: None,
         };
         assert!(!not_running_pod.is_healthy());
     }
@@ -993,6 +1026,7 @@ mod tests {
             is_ready: true,
             pod_type: None,
             bootstrap_port: None,
+            http_port: None,
         };
         assert_eq!(pod_info.worker_url(8080), "http://1.2.3.4:8080");
     }
@@ -1008,6 +1042,7 @@ mod tests {
             is_ready: true,
             pod_type: None,
             bootstrap_port: None,
+            http_port: None,
         };
         assert_eq!(
             pod_info.worker_url(8000),
@@ -1026,6 +1061,7 @@ mod tests {
             is_ready: true,
             pod_type: Some(PodType::Prefill),
             bootstrap_port: Some(8081),
+            http_port: None,
         };
 
         let pod2 = PodInfo {
@@ -1037,6 +1073,7 @@ mod tests {
             is_ready: true,
             pod_type: Some(PodType::Prefill),
             bootstrap_port: Some(8081),
+            http_port: None,
         };
 
         let pod3 = PodInfo {
@@ -1048,6 +1085,7 @@ mod tests {
             is_ready: true,
             pod_type: Some(PodType::Decode),
             bootstrap_port: None,
+            http_port: None,
         };
 
         assert_eq!(pod1, pod2);
@@ -1067,6 +1105,7 @@ mod tests {
             is_ready: false,
             pod_type: None,
             bootstrap_port: None,
+            http_port: None,
         };
         let port = 8080u16;
 
@@ -1102,6 +1141,7 @@ mod tests {
             is_ready: true,
             pod_type: None,
             bootstrap_port: None,
+            http_port: None,
         };
         handle_pod_deletion(
             &pod_info,
@@ -1128,6 +1168,7 @@ mod tests {
             is_ready: true,
             pod_type: Some(PodType::Prefill),
             bootstrap_port: Some(8081),
+            http_port: None,
         };
         let port = 8080u16;
 
@@ -1163,6 +1204,7 @@ mod tests {
             is_ready: true,
             pod_type: Some(PodType::Decode),
             bootstrap_port: None,
+            http_port: None,
         };
         let port = 8080u16;
 
@@ -1196,6 +1238,7 @@ mod tests {
             is_ready: true,
             pod_type: Some(PodType::Prefill),
             bootstrap_port: Some(8081),
+            http_port: None,
         };
 
         let port = 8080u16;
@@ -1241,6 +1284,7 @@ mod tests {
             is_ready: true,
             pod_type: Some(PodType::Decode),
             bootstrap_port: None,
+            http_port: None,
         };
         // Don't add pod to tracked set
 
@@ -1269,6 +1313,7 @@ mod tests {
             is_ready: true,
             pod_type: Some(PodType::Regular),
             bootstrap_port: None,
+            http_port: None,
         };
         let port = 8080u16;
 
@@ -1303,6 +1348,7 @@ mod tests {
             is_ready: true,
             pod_type: Some(PodType::Prefill),
             bootstrap_port: Some(8081),
+            http_port: None,
         };
         let port = 8080u16;
 
@@ -1337,6 +1383,7 @@ mod tests {
             is_ready: true,
             pod_type: Some(PodType::Decode),
             bootstrap_port: None,
+            http_port: None,
         };
 
         let port = 8080u16;
@@ -1383,6 +1430,7 @@ mod tests {
             is_ready: false, // Probe failed: Ready=False
             pod_type: None,
             bootstrap_port: None,
+            http_port: None,
         };
         let port = 8000u16;
 
@@ -1429,6 +1477,7 @@ mod tests {
             is_ready: true, // Healthy, but label changed (role=canary)
             pod_type: None,
             bootstrap_port: None,
+            http_port: None,
         };
         let port = 8000u16;
 
@@ -1475,6 +1524,7 @@ mod tests {
             is_ready: false,
             pod_type: None,
             bootstrap_port: None,
+            http_port: None,
         };
         let port = 8000u16;
 
@@ -1508,6 +1558,7 @@ mod tests {
             is_ready: true,
             pod_type: None,
             bootstrap_port: None,
+            http_port: None,
         };
 
         // Pre-track the legitimate worker
@@ -1530,6 +1581,7 @@ mod tests {
             is_ready: true,
             pod_type: None,
             bootstrap_port: None,
+            http_port: None,
         };
 
         // Event for daemon pod (does not match selector: should_include = false)
@@ -1645,6 +1697,7 @@ mod tests {
             is_ready: true,
             pod_type: Some(PodType::Regular), // Labels stripped!
             bootstrap_port: None,
+            http_port: None,
         };
 
         handle_pod_event(
@@ -1680,6 +1733,7 @@ mod tests {
             is_ready: true,
             pod_type: None,
             bootstrap_port: None,
+            http_port: None,
         };
 
         // Pre-track pod A (as if it was successfully registered)
@@ -1705,6 +1759,7 @@ mod tests {
             is_ready: true,
             pod_type: None,
             bootstrap_port: None,
+            http_port: None,
         };
 
         // Simulate: pod B's event arrives with should_include=false (not in our selector).
@@ -1825,6 +1880,7 @@ mod tests {
             is_ready,
             pod_type: None,
             bootstrap_port: None,
+            http_port: None,
         };
 
         // Running + Ready=True is the ONLY healthy state
@@ -1945,6 +2001,7 @@ mod tests {
             is_ready: true,
             pod_type: None,
             bootstrap_port: None,
+            http_port: None,
         };
 
         // Pre-track the pod with original URL (as if registered)
@@ -1970,6 +2027,7 @@ mod tests {
             is_ready: false, // unready trigger
             pod_type: None,
             bootstrap_port: None,
+            http_port: None,
         };
 
         handle_pod_event(
@@ -2004,6 +2062,7 @@ mod tests {
             is_ready: false,
             pod_type: None,
             bootstrap_port: None,
+            http_port: None,
         };
 
         // Repeated unready events on untracked pod must be clean no-ops (no panic, no error)
@@ -2049,6 +2108,7 @@ mod tests {
             is_ready: true,
             pod_type: None,
             bootstrap_port: None,
+            http_port: None,
         };
         let unready_pod = PodInfo {
             is_ready: false,
@@ -2256,6 +2316,7 @@ mod tests {
             is_ready: true,
             pod_type: None,
             bootstrap_port: None,
+            http_port: None,
         };
         let p2 = PodInfo {
             name: "worker-2".into(),
@@ -2266,6 +2327,7 @@ mod tests {
             is_ready: true,
             pod_type: None,
             bootstrap_port: None,
+            http_port: None,
         };
         let p3 = PodInfo {
             name: "worker-3".into(),
@@ -2276,6 +2338,7 @@ mod tests {
             is_ready: true,
             pod_type: None,
             bootstrap_port: None,
+            http_port: None,
         };
 
         // Pre-track all 3 workers
@@ -2353,6 +2416,7 @@ mod tests {
             is_ready: true,
             pod_type: None,
             bootstrap_port: None,
+            http_port: None,
         };
 
         // Pre-track the pod
@@ -2403,6 +2467,7 @@ mod tests {
             is_ready: true,
             pod_type: None,
             bootstrap_port: None,
+            http_port: None,
         };
         let expected_url = "http://[2001:db8::100]:8000";
         assert_eq!(ipv6_pod.worker_url(port), expected_url);
@@ -2457,6 +2522,7 @@ mod tests {
             is_ready: true,
             pod_type: None,
             bootstrap_port: None,
+            http_port: None,
         };
 
         // Pre-track the pod
@@ -2502,6 +2568,7 @@ mod tests {
             is_ready: true,
             pod_type: None,
             bootstrap_port: None,
+            http_port: None,
         };
 
         // Intentionally poison the mutex
@@ -2566,6 +2633,7 @@ mod tests {
             is_ready: true,
             pod_type: None,
             bootstrap_port: None,
+            http_port: None,
         };
 
         // Pre-track the pod as running
@@ -2692,6 +2760,7 @@ mod tests {
             is_ready: true,
             pod_type: None,
             bootstrap_port: None,
+            http_port: None,
         };
 
         handle_pod_event(
@@ -2753,6 +2822,7 @@ mod tests {
             is_ready: true,
             pod_type: Some(PodType::Decode),
             bootstrap_port: None,
+            http_port: None,
         };
 
         handle_pod_event(
