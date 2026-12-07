@@ -6084,6 +6084,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lingjing_chat_extensions_survive_render_and_worker_dispatch() {
+        let ids = vec![1, 2, 3, 4, 5, 6];
+        let fixture = http_kv_fixture([vec![ids.clone()], vec![ids]], 0, true).await;
+        for stream in [false, true] {
+            let body = serde_json::json!({
+                "messages":[{"role":"user","vendor_field":{"x":1},
+                   "content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral"}},
+                              {"type":"future_part","payload":[1,2]}]}],
+                "tools":[{"type":"function","vendor_tool":[1,2],"cache_control":{"type":"ephemeral"},
+                   "function":{"name":"f","parameters":{"type":"object"},"strict":true,"vendor_function":{"x":1}}}],
+                "stream":stream
+            });
+            let request: ChatCompletionRequest = serde_json::from_value(body.clone()).unwrap();
+            selected_http_worker(
+                fixture
+                    .router
+                    .route_typed_request(None, &request, "/v1/chat/completions", None)
+                    .await,
+            )
+            .await;
+            let calls = fixture.calls.lock();
+            assert!(calls
+                .iter()
+                .rev()
+                .take(3)
+                .any(|(_, path, _)| path.ends_with("/render")));
+            for (_, _, payload) in calls.iter().rev().take(3) {
+                assert_eq!(payload["messages"], body["messages"]);
+                assert_eq!(payload["tools"], body["tools"]);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn http_render_uses_each_workers_own_tokens_and_batch_prefixes() {
         let a = vec![1, 2, 3, 4, 5, 6];
         let b = vec![11, 12, 13, 14, 15, 16];
