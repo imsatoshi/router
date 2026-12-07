@@ -474,8 +474,11 @@ mod tests {
     }
 
     fn provider() -> VllmMetricsObservationProvider {
-        VllmMetricsObservationProvider::new(reqwest::Client::new(), None)
-            .with_request_timeout(Duration::from_millis(500))
+        VllmMetricsObservationProvider::new(
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+            None,
+        )
+        .with_request_timeout(Duration::from_millis(500))
     }
 
     fn replica<'a>(summary: &'a Value, url: &str) -> &'a Value {

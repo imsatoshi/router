@@ -5447,6 +5447,7 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         let mut router = create_test_regular_router();
+        router.client = Client::builder().no_proxy().build().unwrap();
         router.worker_registry = Arc::new(WorkerRegistry::new());
         router.worker_registry.register(Arc::new(BasicWorker::new(
             format!("http://{address}"),
@@ -5679,10 +5680,16 @@ mod tests {
     }
 
     async fn selected_http_worker(response: Response) -> usize {
-        assert_eq!(response.status(), StatusCode::OK);
+        let status = response.status();
         let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
             .await
             .unwrap();
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "response: {}",
+            String::from_utf8_lossy(&bytes)
+        );
         serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["worker"]
             .as_u64()
             .unwrap() as usize
