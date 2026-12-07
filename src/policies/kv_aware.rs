@@ -1830,12 +1830,49 @@ impl KvAwarePolicy {
                         record.release_ref();
                     }
                     let eligible = Self::eligible_positions(workers, &plan, excluded_workers);
-                    let position = self.pick_position(
+                    let mut position = self.pick_position(
                         plan.has_tokens,
                         &costs,
                         &components,
                         eligible.as_deref(),
                     )?;
+                    // Do not redirect a continuation or retry solely on the
+                    // sampled load summary. For a new session, honour the
+                    // existing opt-in avoidance only with a fresh alternative.
+                    if affinity_position.is_none()
+                        && excluded_workers.is_empty()
+                        && request_prefill_tokens(
+                            &candidates[position],
+                            &CostParams {
+                                block_size: plan.bindings[position].block_size,
+                                ..self.params
+                            },
+                        ) >= plan.input_tokens[position] as u64
+                    {
+                        if let Some(state) = crate::lingjing_load::state() {
+                            if state.config().avoid_saturated
+                                && state.is_saturated(workers[plan.healthy[position]].url())
+                            {
+                                let alternatives: Vec<_> = (0..costs.len())
+                                    .filter(|&i| {
+                                        state.fresh_unsaturated(workers[plan.healthy[i]].url())
+                                    })
+                                    .filter(|&i| {
+                                        let cap = state.config().max_num_seqs;
+                                        cap == 0 || workers[plan.healthy[i]].load() < cap
+                                    })
+                                    .collect();
+                                if !alternatives.is_empty() {
+                                    position = self.pick_position(
+                                        plan.has_tokens,
+                                        &costs,
+                                        &components,
+                                        Some(&alternatives),
+                                    )?;
+                                }
+                            }
+                        }
+                    }
                     (position, None)
                 }
             };

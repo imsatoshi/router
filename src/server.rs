@@ -78,6 +78,13 @@ impl AppContext {
         let rate_limit_tokens = rate_limit_tokens_per_second.unwrap_or(max_concurrent_requests);
         let rate_limiter = Arc::new(TokenBucket::new(max_concurrent_requests, rate_limit_tokens));
 
+        // The KV policy has no pre-dispatch cache-miss proof for 0007. Reject
+        // unsupported activation at startup rather than silently changing it.
+        if std::env::var("LINGJING_LOAD_REJECT_HEADER")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "true"))
+        {
+            return Err("LINGJING_LOAD_REJECT_HEADER is not supported in the v0.1.18 port".into());
+        }
         let worker_registry = Arc::new(WorkerRegistry::new());
         // Optional Lingjing bounded affinity is colocated-only; upstream TTL
         // without this knob retains its original hard-affinity semantics.
@@ -847,6 +854,13 @@ pub struct ServerConfig {
 
 /// Build the Axum application with all routes and middleware using the
 /// current runtime OpenTelemetry state.
+async fn lingjing_load_summary(State(state): State<Arc<AppState>>) -> Response {
+    match crate::lingjing_load::state() {
+        Some(load) => Json(load.summary(&state.context.worker_registry)).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
 pub fn build_app(
     app_state: Arc<AppState>,
     max_payload_size: usize,
@@ -944,6 +958,8 @@ pub fn build_app_with_wasm_middleware(
     ));
 
     let public_routes = Router::new()
+        .route("/lingjing/load", get(lingjing_load_summary))
+        .route("/metrics", get(|| async { StatusCode::NOT_FOUND }))
         .route("/liveness", get(liveness))
         .route("/readiness", get(readiness))
         .route("/health", get(health))
@@ -1090,6 +1106,11 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
     println!("DEBUG: AppContext created");
 
     let app_context = Arc::new(app_context);
+    crate::lingjing_load::start_from_env(
+        app_context.worker_registry.clone(),
+        app_context.client.clone(),
+        app_context.router_config.api_key.clone(),
+    );
 
     // Create the appropriate router based on enable_igw flag
     let (router, router_manager): (Arc<dyn RouterTrait>, Option<Arc<RouterManager>>) =
