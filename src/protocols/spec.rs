@@ -350,7 +350,8 @@ pub struct ChatCompletionRequest {
     pub model: Option<String>,
 
     /// A list of messages comprising the conversation so far
-    pub messages: Vec<ChatMessage>,
+    #[serde(deserialize_with = "deserialize_request_messages")]
+    pub messages: Vec<Value>,
 
     /// What sampling temperature to use, between 0 and 2
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -530,6 +531,23 @@ pub struct ChatCompletionRequest {
     pub other: serde_json::Map<String, serde_json::Value>,
 }
 
+// HTTP inference owns the message schema. Decode a separate typed projection
+// only for routing and gRPC; never serialize that projection onto the wire.
+fn deserialize_request_messages<'de, D>(deserializer: D) -> Result<Vec<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let messages = Vec::<Value>::deserialize(deserializer)?;
+    for (i, message) in messages.iter().enumerate() {
+        if message.get("role").and_then(Value::as_str).is_none() {
+            return Err(serde::de::Error::custom(format!(
+                "messages[{i}].role must be a string"
+            )));
+        }
+    }
+    Ok(messages)
+}
+
 impl ChatCompletionRequest {
     /// Cache keys lead with the stable schema preamble: appending a turn only
     /// extends the message history, so the shared prefix survives even when
@@ -545,8 +563,11 @@ impl ChatCompletionRequest {
 
     fn message_routing_parts(&self, include_other: bool) -> Vec<String> {
         let mut parts = Vec::new();
-        for message in &self.messages {
-            match message {
+        for raw in &self.messages {
+            let Ok(message) = serde_json::from_value::<ChatMessage>(raw.clone()) else {
+                continue;
+            };
+            match &message {
                 ChatMessage::System { content, .. } => {
                     for text in content.routing_texts() {
                         parts.push(format!("system:{}", text.trim()));
@@ -5173,7 +5194,7 @@ mod tests {
         });
 
         let request: ChatCompletionRequest = serde_json::from_value(original.clone()).unwrap();
-        assert!(matches!(&request.messages[0], ChatMessage::Other(_)));
+        assert_eq!(request.messages[0]["role"], "latest_reminder");
 
         let serialized = serde_json::to_value(request).unwrap();
         for (key, expected) in original.as_object().unwrap() {

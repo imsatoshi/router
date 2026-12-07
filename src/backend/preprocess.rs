@@ -1136,12 +1136,13 @@ fn tokenize_vllm(request: &ChatCompletionRequest, frontend: &VllmFrontend) -> Re
 }
 
 fn spec_messages_to_upstream(
-    messages: &[SpecChatMessage],
+    messages: &[serde_json::Value],
 ) -> Result<Vec<super::vllm_frontend::UpstreamChatMessage>> {
     messages
         .iter()
-        .map(|message| {
-            Ok(match message {
+        .map(|raw| {
+            let message: SpecChatMessage = serde_json::from_value(raw.clone())?;
+            Ok(match &message {
                 SpecChatMessage::System { content, .. } => system_text(user_content_text(content)?),
                 SpecChatMessage::User { content, .. } => user_text(user_content_text(content)?),
                 SpecChatMessage::Assistant {
