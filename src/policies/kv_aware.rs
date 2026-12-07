@@ -2084,6 +2084,7 @@ impl KvAwarePolicy {
             crate::metrics::RouterMetrics::record_prefix_routing_decision(
                 "kv_aware", "regular", outcome,
             );
+            crate::lingjing_request_log::policy_result(outcome);
             tracing::debug!(
                 outcome,
                 worker = workers[worker_index].url(),
