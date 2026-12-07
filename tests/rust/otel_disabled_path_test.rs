@@ -85,7 +85,7 @@ fn propagate_trace_headers_passively_forwards_only_w3c_headers_when_otel_disable
     incoming.insert("x-extra-header", HeaderValue::from_static("ignore-me"));
 
     let request = header_utils::propagate_trace_headers(
-        reqwest::Client::new().post("http://example.com"),
+        reqwest::Client::new().post("https://example.com"),
         Some(&incoming),
     )
     .build()
