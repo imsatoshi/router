@@ -7,14 +7,14 @@ current implementation and the evidence used for each item.
 | --- | --- | --- | --- |
 | 0001 | 已移植 | `src/policies/cache_aware.rs:245-275,623-645` adds tree-size to the low-load tie key. | `low_match_load_ties_use_tree_size_before_random_tie_break` |
 | 0002 | 已移植 | `src/lingjing_affinity.rs` adds peer resolution, self-IP filtering, startup snapshot, 100 ms batching and journal. `src/server.rs` exposes the snapshot and apply endpoints. | `lingjing_affinity::tests`, `two_router_instances_exchange_affinity_over_http` |
-| 0003 | 由上游 #470 语义取代并保留回归测试 | `src/routers/http/router.rs:12070-12154` keeps the bounded forwarder cancellation behavior for an idle upstream stream. | `test_stalled_stream_disconnect_before_tracked_0003`, `test_stalled_stream_disconnect_between_tracked_0003` |
+| 0003 | 由上游 #470 语义取代并保留回归测试 | Upstream commit `7743f0e` supplies the bounded SSE forwarder. `src/routers/http/router.rs:12070-12154` retains the `tx.closed()` cancellation behavior for an idle upstream stream. | `test_stalled_stream_disconnect_before_tracked_0003`, `test_stalled_stream_disconnect_between_tracked_0003` |
 | 0004 | 已移植 | `src/routers/http/router.rs:135-252` keeps one `RequestLoadGuard` across dispatch, response streaming and drop, while the forwarding path preserves the original bytes and headers. | `relay_attempt_and_fallback_share_one_load_reservation`, request forwarding unit coverage |
-| 0005 | 已移植 | `src/core/worker_registry.rs:521-540` resets drift only when the fleet is near idle, preserving active reservations. | `drift_reset_spares_busy_workers_and_clears_near_idle_drift` |
+| 0005 | 已移植 | `src/core/worker_registry.rs:521-540` resets drift only when the fleet is near idle, preserving active reservations. | `drift_reset_spares_busy_workers_and_clears_near_idle_drift`, non-2xx stream release tests |
 | 0006 | 已移植 | Current KV-aware admission and load accounting remain in the branch. | KV-aware library suite |
 | 0007 | 已移植 | Current router and relay configuration wiring remains in the branch. | compatibility smoke and relay suite |
 | 0008 | 已移植 | `src/lingjing_warmup.rs`, `src/policies/cache_aware.rs` and `src/server.rs` implement all warmup, keep-hit, eviction-affinity, exact-session, route-quality and load switches. Defaults are off. | `slow_start_and_kept_affinity_over_real_http`, warmup unit suite, compatibility smoke |
 | 0009 | 已移植 | `src/lingjing_uncached.rs` implements all `LINGJING_UNCACHED_*` settings, reservations, first-chunk release, timeout release and peer snapshots. Defaults are off. | `a_charge_ends_at_the_first_chunk_or_when_the_client_leaves`, uncached unit suite |
-| 0010 | 由上游 #382 语义取代并保留回归测试 | Existing request lifecycle and response ownership cover the upstream change. | focused router lifecycle tests |
+| 0010 | 由上游 #382 语义取代并保留回归测试 | Backport commit `102b395` carries upstream `202713e`. The current implementation reconciles Prefill cached-token usage in `src/routers/http/vllm_pd_router.rs:408-510` and preserves the response dialects. | `reconciled_dual_dialect_json_observes_the_rewritten_field`, `finalizer_reconciles_identity_encoded_responses`, `finalizer_reconciles_usage_accounting_edge_cases_for_json_and_sse` |
 | 0011 | 已移植 | Existing router lifecycle and metrics changes remain intact. | focused router and metrics suites |
 | 0012 | 已移植 | Existing connector and admission changes remain intact. | connector and admission suites |
 | 0013 | 已移植 | Existing cache-aware and KV-aware selection changes remain intact. | cache-aware and KV-aware suites |
