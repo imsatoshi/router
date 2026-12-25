@@ -396,7 +396,7 @@ impl State {
         history.push_back((now, current));
         let in_grace = now.saturating_duration_since(self.started)
             < Duration::from_secs(self.cfg.startup_grace_secs);
-        if current + 1 <= high_water || in_grace || inner.warm.contains_key(url) {
+        if current < high_water || in_grace || inner.warm.contains_key(url) {
             return false;
         }
         inner.warm.insert(

@@ -311,7 +311,7 @@ async fn run(host: String, port: u16, self_ip: String, rx: Receiver<Affinity>) {
         if batch.is_empty() {
             continue;
         }
-        if refreshed.map_or(true, |t| t.elapsed() >= PEER_REFRESH) {
+        if refreshed.is_none_or(|t| t.elapsed() >= PEER_REFRESH) {
             peers = resolve_peers(&host, port, &self_ip).await;
             refreshed = Some(Instant::now());
         }

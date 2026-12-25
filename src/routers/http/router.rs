@@ -4289,7 +4289,7 @@ impl RouterTrait for Router {
             .get("session_params")
             .and_then(|params| params.get("session_id"))
             .and_then(serde_json::Value::as_str)
-            .or_else(|| request_text.as_deref())
+            .or(request_text.as_deref())
             .unwrap_or("");
         let is_stream = body
             .get("stream")
@@ -11417,7 +11417,7 @@ mod tests {
         // Contacting the relay would fall back with a `-d` request ID and change the bytes.
         let (_closed, relay_url) = refused();
         let headers = rid("same-1");
-        let mut plain = admission_router(&[url.clone()], false, 1);
+        let mut plain = admission_router(std::slice::from_ref(&url), false, 1);
         plain.router.body_relay = Some(Arc::new(
             RouterRelay::new(
                 RelayConfig {
@@ -11443,7 +11443,7 @@ mod tests {
             ("breaker open", RelayMode::On, ALL, true),
         ] {
             let (f, relay) = with_relay(
-                &[url.clone()],
+                std::slice::from_ref(&url),
                 &relay_url,
                 1,
                 Breaker::new(1, Duration::from_secs(60)),
@@ -11475,12 +11475,12 @@ mod tests {
             let url = format!("http://{}", engine.addr);
             let relay = start_relay(test_config(engine.addr.port())).await;
             let headers = rid("relay-1");
-            let plain = admission_router(&[url.clone()], false, 1);
+            let plain = admission_router(std::slice::from_ref(&url), false, 1);
             chat(&plain, &headers, &relay_req(stream)).await;
             let direct = engine.requests.recv().await.unwrap();
 
             let (f, router_relay) = with_relay(
-                &[url.clone()],
+                std::slice::from_ref(&url),
                 &relay.url,
                 1,
                 Breaker::default(),
@@ -12220,5 +12220,407 @@ mod tests {
         drop(response);
         server.abort();
         let _ = server.await;
+    }
+
+    // ── 0004: load reservations are cancellation-safe and released exactly once ──
+
+    fn cache_aware_router_with_0004(url: &str, max_retries: u32) -> (Router, Arc<dyn Worker>) {
+        let worker_registry = Arc::new(WorkerRegistry::new());
+        let policy_registry = Arc::new(PolicyRegistry::new(
+            crate::config::types::PolicyConfig::CacheAware {
+                cache_threshold: 0.3,
+                balance_abs_threshold: 64,
+                balance_rel_threshold: 1.5,
+                eviction_interval_secs: 60,
+                max_tree_size: 1 << 20,
+            },
+        ));
+        let worker: Arc<dyn Worker> =
+            Arc::new(BasicWorker::new(url.to_string(), WorkerType::Regular));
+        worker_registry.register(worker.clone());
+        let mut router = create_test_regular_router();
+        router.worker_registry = worker_registry;
+        router.policy_registry = policy_registry;
+        router.retry_config.max_retries = max_retries;
+        router.retry_config.initial_backoff_ms = 1;
+        router.retry_config.max_backoff_ms = 1;
+        router.retry_config.backoff_multiplier = 1.0;
+        router.retry_config.jitter_factor = 0.0;
+        (router, worker)
+    }
+
+    async fn read_http_request_0004(socket: &mut tokio::net::TcpStream) -> Option<String> {
+        use tokio::io::AsyncReadExt;
+        let mut request = Vec::new();
+        let mut byte = [0u8; 1];
+        while !request.ends_with(b"\r\n\r\n") {
+            if socket.read(&mut byte).await.ok()? != 1 {
+                return None;
+            }
+            request.push(byte[0]);
+        }
+        let headers = String::from_utf8(request).unwrap();
+        let length: usize = headers
+            .lines()
+            .find_map(|line| {
+                line.to_ascii_lowercase()
+                    .strip_prefix("content-length: ")
+                    .map(|v| v.trim().parse().unwrap())
+            })
+            .unwrap_or(0);
+        let mut body = vec![0; length];
+        socket.read_exact(&mut body).await.ok()?;
+        Some(headers)
+    }
+
+    /// Serve every connection with `reply` (None = read the request, then never answer).
+    async fn serve_0004(
+        reply: Option<&'static [u8]>,
+    ) -> (String, tokio::sync::mpsc::UnboundedReceiver<()>) {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (seen_tx, seen_rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let seen_tx = seen_tx.clone();
+                tokio::spawn(async move {
+                    if read_http_request_0004(&mut socket).await.is_none() {
+                        return;
+                    }
+                    let _ = seen_tx.send(());
+                    match reply {
+                        Some(bytes) => {
+                            let _ = socket.write_all(bytes).await;
+                        }
+                        None => tokio::time::sleep(Duration::from_secs(30)).await,
+                    }
+                });
+            }
+        });
+        (url, seen_rx)
+    }
+
+    async fn settled_load_0004(worker: &Arc<dyn Worker>, want: usize) -> usize {
+        // Streaming forwarders release asynchronously; wait briefly, then make sure it stays.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while worker.load() != want && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        worker.load()
+    }
+
+    fn gen_req_0004(stream: bool) -> crate::protocols::spec::GenerateRequest {
+        serde_json::from_value(
+            serde_json::json!({"text": "load reservation test", "stream": stream}),
+        )
+        .unwrap()
+    }
+
+    async fn client_drops_before_headers_0004(stream: bool) {
+        let (url, mut seen) = serve_0004(None).await;
+        let (router, worker) = cache_aware_router_with_0004(&url, 1);
+        let req = gen_req_0004(stream);
+        let mut routed = Box::pin(router.route_typed_request(None, &req, "/generate", None));
+        tokio::select! {
+            _ = &mut routed => panic!("backend never answers"),
+            _ = seen.recv() => {}
+        }
+        assert_eq!(worker.load(), 1, "request in flight holds one load");
+        drop(routed);
+        // The handler future is gone (client disconnected before response headers).
+        assert_eq!(worker.load(), 0, "dropped request must release its load");
+    }
+
+    #[tokio::test]
+    async fn test_load_released_when_client_drops_before_headers_nonstream_0004() {
+        client_drops_before_headers_0004(false).await;
+    }
+
+    #[tokio::test]
+    async fn test_load_released_when_client_drops_before_headers_stream_0004() {
+        client_drops_before_headers_0004(true).await;
+    }
+
+    #[tokio::test]
+    async fn test_load_released_when_dropped_at_first_await_0004() {
+        let (url, _seen) = serve_0004(None).await;
+        let (router, worker) = cache_aware_router_with_0004(&url, 1);
+        let req = gen_req_0004(false);
+        let _ = tokio::time::timeout(
+            Duration::ZERO,
+            router.route_typed_request(None, &req, "/generate", None),
+        )
+        .await;
+        assert_eq!(worker.load(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_nonstream_body_error_releases_load_once_0004() {
+        let (url, _seen) = serve_0004(Some(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n0123456789",
+        ))
+        .await;
+        let (router, worker) = cache_aware_router_with_0004(&url, 1);
+        worker.increment_load(); // another request in flight on this worker
+        let request: crate::protocols::spec::GenerateRequest =
+            serde_json::from_value(serde_json::json!({"text": "body error", "stream": false}))
+                .unwrap();
+        let response = router
+            .send_typed_request(
+                &request,
+                TypedDispatch {
+                    attempt: 0,
+                    headers: None,
+                    route: "/generate",
+                    worker_url: &url,
+                    is_stream: false,
+                    completion: None,
+                    load: RequestLoadGuard::from_selection(worker.clone(), None, true),
+                    prepared: None,
+                    request_body: None,
+                    timeout: None,
+                },
+                None,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(worker.load(), 1, "only this request's load may be released");
+    }
+
+    async fn retryable_status_releases_once_0004(stream: bool) {
+        let (url, mut seen) = serve_0004(Some(
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ))
+        .await;
+        let (router, worker) = cache_aware_router_with_0004(&url, 3);
+        worker.increment_load(); // another request in flight on this worker
+        let req = gen_req_0004(stream);
+        let response = router
+            .route_typed_request(None, &req, "/generate", None)
+            .await;
+        drop(response);
+        let mut attempts = 0;
+        while seen.try_recv().is_ok() {
+            attempts += 1;
+        }
+        assert!(attempts >= 2, "expected retries, got {attempts} attempt(s)");
+        assert_eq!(
+            settled_load_0004(&worker, 1).await,
+            1,
+            "each attempt must release exactly its own load"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_retryable_status_releases_load_once_nonstream_0004() {
+        retryable_status_releases_once_0004(false).await;
+    }
+
+    #[tokio::test]
+    async fn test_retryable_status_releases_load_once_stream_0004() {
+        retryable_status_releases_once_0004(true).await;
+    }
+
+    #[tokio::test]
+    async fn test_load_released_after_normal_responses_0004() {
+        use http_body_util::BodyExt;
+        let (url, _seen) = serve_0004(Some(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+        ))
+        .await;
+        let (router, worker) = cache_aware_router_with_0004(&url, 1);
+        let response = router
+            .route_typed_request(None, &gen_req_0004(false), "/generate", None)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(worker.load(), 0);
+
+        let sse: &'static [u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 24\r\n\r\ndata: {}\n\ndata: [DONE]\n\n";
+        let (url, _seen) = serve_0004(Some(sse)).await;
+        let (router, worker) = cache_aware_router_with_0004(&url, 1);
+        let response = router
+            .route_typed_request(None, &gen_req_0004(true), "/generate", None)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert!(body.ends_with(b"data: [DONE]\n\n"));
+        assert_eq!(settled_load_0004(&worker, 0).await, 0);
+    }
+
+    // ── 0005: gaps in 0004's coverage and the drift reset guard ──
+
+    /// Serve one connection: write `head` then keep the socket open (no body end).
+    async fn serve_and_hold_0005(head: &'static [u8]) -> String {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            if read_http_request_0004(&mut socket).await.is_none() {
+                return;
+            }
+            let _ = socket.write_all(head).await;
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn test_stream_load_released_at_done_while_upstream_stays_open_0005() {
+        use http_body_util::BodyExt;
+        // [DONE] arrives but the upstream never ends the chunked body.
+        let url = serve_and_hold_0005(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n8\r\ndata: {}\r\ne\r\ndata: [DONE]\n\n\r\n").await;
+        let (router, worker) = cache_aware_router_with_0004(&url, 1);
+        let mut response = router
+            .route_typed_request(None, &gen_req_0004(true), "/generate", None)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut seen = Vec::new();
+        while !seen.windows(12).any(|w| w == b"data: [DONE]") {
+            let frame = tokio::time::timeout(Duration::from_secs(2), response.body_mut().frame())
+                .await
+                .expect("[DONE] frame")
+                .unwrap()
+                .unwrap();
+            seen.extend_from_slice(frame.into_data().unwrap().as_ref());
+        }
+        // Body still open (upstream holds the socket), but the request is done generating.
+        assert_eq!(
+            settled_load_0004(&worker, 0).await,
+            0,
+            "[DONE] must release the load"
+        );
+        drop(response);
+    }
+
+    /// Backend that answers 503 and records the worker's load at the moment each attempt arrives.
+    async fn serve_503_probe_0005(
+        slot: Arc<std::sync::OnceLock<Arc<dyn Worker>>>,
+        seen: Arc<std::sync::Mutex<Vec<usize>>>,
+    ) -> String {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let (slot, seen) = (slot.clone(), seen.clone());
+                tokio::spawn(async move {
+                    if read_http_request_0004(&mut socket).await.is_none() {
+                        return;
+                    }
+                    seen.lock()
+                        .unwrap()
+                        .push(slot.get().map(|w| w.load()).unwrap_or(usize::MAX));
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                });
+            }
+        });
+        url
+    }
+
+    async fn every_retry_attempt_holds_a_load_0005(stream: bool) {
+        let slot = Arc::new(std::sync::OnceLock::new());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let url = serve_503_probe_0005(slot.clone(), seen.clone()).await;
+        let (router, worker) = cache_aware_router_with_0004(&url, 3);
+        let _ = slot.set(worker.clone());
+        worker.increment_load(); // another request in flight on this worker
+        drop(
+            router
+                .route_typed_request(None, &gen_req_0004(stream), "/generate", None)
+                .await,
+        );
+        let loads = seen.lock().unwrap().clone();
+        assert!(loads.len() >= 2, "expected retries, got {loads:?}");
+        // Sentinel 1 + exactly this attempt's own reservation; the previous attempt is already released.
+        assert!(
+            loads.iter().all(|&l| l == 2),
+            "each attempt must hold exactly one load: {loads:?}"
+        );
+        assert_eq!(settled_load_0004(&worker, 1).await, 1);
+    }
+
+    #[tokio::test]
+    async fn test_every_retry_attempt_holds_a_load_nonstream_0005() {
+        every_retry_attempt_holds_a_load_0005(false).await;
+    }
+
+    #[tokio::test]
+    async fn test_every_retry_attempt_holds_a_load_stream_0005() {
+        every_retry_attempt_holds_a_load_0005(true).await;
+    }
+
+    #[tokio::test]
+    async fn test_into_worker_hands_over_without_releasing_0005() {
+        use http_body_util::BodyExt;
+        // 0005 handed a reservation's worker to the body. v0.1.18.1 moves the whole
+        // RequestLoadGuard into the body instead; the load contract is the same.
+        let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            "http://handover:1".to_string(),
+            WorkerType::Regular,
+        ));
+        let reservation = RequestLoadGuard::from_selection(worker.clone(), None, true);
+        assert_eq!(
+            worker.load(),
+            1,
+            "handing over must neither release nor duplicate the load"
+        );
+        let response =
+            hold_request_load_until_body_done(Response::new(Body::from("done")), reservation);
+        assert_eq!(worker.load(), 1, "body still owns the load");
+        let _ = response.into_body().collect().await.unwrap();
+        assert_eq!(worker.load(), 0, "body completion releases it exactly once");
+    }
+
+    #[test]
+    fn test_drift_reset_spares_busy_workers_0005() {
+        use crate::core::worker_registry::reset_drifted_loads;
+        let a: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            "http://reset-a:1".to_string(),
+            WorkerType::Regular,
+        ));
+        let b: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            "http://reset-b:1".to_string(),
+            WorkerType::Regular,
+        ));
+        // A long generation spanning the reset cycle: a busy fleet keeps its real counts.
+        let long_runs: Vec<_> = (0..3)
+            .map(|_| RequestLoadGuard::from_selection(a.clone(), None, true))
+            .collect();
+        let other = RequestLoadGuard::from_selection(b.clone(), None, true);
+        assert!(
+            !reset_drifted_loads(&[a.clone(), b.clone()]),
+            "must not reset while a worker is busy"
+        );
+        assert_eq!((a.load(), b.load()), (3, 1));
+        drop(long_runs);
+        assert_eq!(
+            a.load(),
+            0,
+            "finished generations release their own counts only"
+        );
+        assert_eq!(
+            b.load(),
+            1,
+            "the other worker's in-flight count is untouched"
+        );
+        drop(other);
+        // Near-idle fleet with leaked counts from unguarded paths: reset clears the drift.
+        b.increment_load();
+        b.increment_load();
+        assert!(reset_drifted_loads(&[a.clone(), b.clone()]));
+        assert_eq!((a.load(), b.load()), (0, 0));
     }
 }
