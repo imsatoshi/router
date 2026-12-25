@@ -434,77 +434,98 @@ async fn two_router_instances_exchange_affinity_over_http() {
     std::env::set_var("LINGJING_ROUTER_PEER_PORT", peer_port.to_string());
     std::env::set_var("LINGJING_ROUTER_SELF_IP", "192.0.2.1");
     vllm_router_rs::lingjing_affinity::start_from_env();
+    let applied_before = vllm_router_rs::lingjing_affinity::applied_total();
 
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
-    let session = "0123456789abcdef";
-    let body = chat_body(session, 16);
-    let response = client
-        .post(format!("{router_a}/v1/chat/completions"))
-        .header("content-type", "application/json")
-        .body(body.clone())
-        .send()
-        .await
-        .unwrap();
-    assert!(
-        response.status().is_success(),
-        "router A: {}",
-        response.status()
-    );
-    let _ = response.bytes().await;
-
-    let snapshot_url = format!("{router_b}/lingjing/affinity");
-    let mut snapshot = Vec::<serde_json::Value>::new();
-    for _ in 0..20 {
-        snapshot = client
-            .get(&snapshot_url)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        if snapshot.iter().any(|item| item["text"] == session) {
-            break;
+    let send = |router: String, session: String| {
+        let client = client.clone();
+        async move {
+            let response = client
+                .post(format!("{router}/v1/chat/completions"))
+                .header("content-type", "application/json")
+                .body(chat_body(&session, 16))
+                .send()
+                .await
+                .unwrap();
+            assert!(
+                response.status().is_success(),
+                "{router}: {}",
+                response.status()
+            );
+            let _ = response.bytes().await;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-    let entry = snapshot
-        .iter()
-        .find(|item| item["text"] == session)
-        .expect("router B received the affinity snapshot");
-    let target = entry["url"].as_str().unwrap();
-    assert!(
-        target == engine_a || target == engine_b,
-        "unknown target {target}"
-    );
-
-    let response = client
-        .post(format!("{router_b}/v1/chat/completions"))
-        .header("content-type", "application/json")
-        .body(body)
-        .send()
-        .await
-        .unwrap();
-    assert!(
-        response.status().is_success(),
-        "router B: {}",
-        response.status()
-    );
-    let _ = response.bytes().await;
-
-    let count = |seen: &Seen| {
+    };
+    let count = |seen: &Seen, session: &str| {
         seen.lock()
             .unwrap()
             .iter()
-            .filter(|id| *id == session)
+            .filter(|id| id.as_str() == session)
             .count()
     };
-    assert_eq!(count(&seen_a) + count(&seen_b), 2);
-    if target == engine_a {
-        assert_eq!(count(&seen_a), 2, "router B did not use the synced target");
-        assert_eq!(count(&seen_b), 0);
-    } else {
-        assert_eq!(count(&seen_a), 0);
-        assert_eq!(count(&seen_b), 2, "router B did not use the synced target");
+
+    // Router A spreads several sessions over both engines.
+    let sessions: Vec<String> = (0..8)
+        .map(|i| format!("{i:x}123456789abcde{i:x}"))
+        .collect();
+    for session in &sessions {
+        send(router_a.clone(), session.clone()).await;
+    }
+    let placed: Vec<(String, bool)> = sessions
+        .iter()
+        .map(|s| (s.clone(), count(&seen_a, s) == 1))
+        .collect();
+    assert!(
+        placed.iter().any(|(_, on_a)| *on_a) && placed.iter().any(|(_, on_a)| !*on_a),
+        "router A must use both engines: {placed:?}"
+    );
+
+    // Both routers share the process-wide journal, so router A's own placements
+    // already show up in router B's snapshot. Wait until router B has applied
+    // every broadcast entry to its tree before routing the sessions there.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while vllm_router_rs::lingjing_affinity::applied_total()
+        < applied_before + sessions.len() as u64
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "router B never applied the broadcast"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let snapshot: Vec<serde_json::Value> = client
+        .get(format!("{router_b}/lingjing/affinity"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    for session in &sessions {
+        assert!(
+            snapshot.iter().any(|item| item["text"] == session.as_str()),
+            "router B snapshot misses {session}"
+        );
+    }
+
+    // Reverse order: without the synced affinity, router B's own placement of
+    // the same sequence would not line up with router A's.
+    for session in sessions.iter().rev() {
+        send(router_b.clone(), session.clone()).await;
+    }
+    for (session, on_a) in &placed {
+        let (a, b) = (count(&seen_a, session), count(&seen_b, session));
+        if *on_a {
+            assert_eq!(
+                (a, b),
+                (2, 0),
+                "router B did not use the synced target for {session}"
+            );
+        } else {
+            assert_eq!(
+                (a, b),
+                (0, 2),
+                "router B did not use the synced target for {session}"
+            );
+        }
     }
 }

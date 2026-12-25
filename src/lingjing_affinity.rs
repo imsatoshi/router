@@ -20,7 +20,7 @@ use crate::tree::Tree;
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -49,6 +49,7 @@ static TREES: OnceLock<Mutex<Vec<Trees>>> = OnceLock::new();
 static SENDER: OnceLock<SyncSender<Affinity>> = OnceLock::new();
 /// false only while a router with peers is pulling the startup snapshot.
 static BOOTSTRAPPED: AtomicBool = AtomicBool::new(true);
+static APPLIED: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
 struct Journal {
@@ -181,11 +182,19 @@ pub fn apply(items: &[Affinity]) -> usize {
         record(&it.model, &it.text, &it.url);
         applied += 1;
     }
+    APPLIED.fetch_add(applied as u64, Ordering::Release);
     metrics::counter!("vllm_router_lingjing_affinity_total", "result" => "applied")
         .increment(applied as u64);
     metrics::counter!("vllm_router_lingjing_affinity_total", "result" => "rejected")
         .increment(rejected as u64);
     applied
+}
+
+/// Entries this process has applied from peers. The journal also records local
+/// placements, so a test running two routers in one process waits on this instead.
+#[doc(hidden)]
+pub fn applied_total() -> u64 {
+    APPLIED.load(Ordering::Acquire)
 }
 
 /// Start the broadcaster when LINGJING_ROUTER_PEERS is set. Must run inside a tokio runtime.
