@@ -226,6 +226,15 @@ name = "lingjing_chat_forward_test"
 path = "tests/rust/lingjing_chat_forward_test.rs"
 
 [[test]]
+name = "lingjing_uncached_test"
+path = "tests/lingjing_uncached_test.rs"
+
+
+[[test]]
+name = "lingjing_session_affinity_test"
+path = "tests/lingjing_session_affinity_test.rs"
+
+[[test]]
 name = "otel_config_test"
 path = "tests/rust/otel_config_test.rs"
 

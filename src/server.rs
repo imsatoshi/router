@@ -242,6 +242,14 @@ async fn readiness(State(state): State<Arc<AppState>>, req: Request) -> Response
     if let Err(response) = authorize_request(&state, &headers).await {
         return response;
     }
+    // lingjing patch: stay not-ready until the startup affinity snapshot is applied.
+    if !crate::lingjing_affinity::bootstrap_ready() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "lingjing affinity bootstrap pending",
+        )
+            .into_response();
+    }
 
     state.router.readiness()
 }
@@ -623,16 +631,28 @@ async fn list_workers(State(state): State<Arc<AppState>>, headers: http::HeaderM
     Json(serde_json::json!({ "urls": worker_list })).into_response()
 }
 
+/// lingjing patch (0008): `keep_affinity=1` is ignored by 0007 routers (an unknown query field),
+/// so volcano can send it before the router rollout finishes.
+#[derive(Deserialize)]
+struct RemoveWorkerQuery {
+    url: String,
+    keep_affinity: Option<String>,
+}
+
 async fn remove_worker(
     State(state): State<Arc<AppState>>,
-    Query(UrlQuery { url }): Query<UrlQuery>,
+    Query(RemoveWorkerQuery { url, keep_affinity }): Query<RemoveWorkerQuery>,
     headers: http::HeaderMap,
 ) -> Response {
     if let Err(response) = authorize_request(&state, &headers).await {
         return response;
     }
 
-    state.router.remove_worker(&url);
+    if keep_affinity.as_deref() == Some("1") {
+        state.router.remove_worker_keep_affinity(&url);
+    } else {
+        state.router.remove_worker(&url);
+    }
     (
         StatusCode::OK,
         format!("Successfully removed worker: {url}"),
@@ -646,6 +666,65 @@ async fn flush_cache(State(state): State<Arc<AppState>>, headers: http::HeaderMa
     }
 
     state.router.flush_cache().await
+}
+
+/// lingjing patch: snapshot of remembered affinities for a peer router that just started.
+async fn lingjing_affinity_snapshot(
+    State(state): State<Arc<AppState>>,
+    headers: http::HeaderMap,
+) -> Response {
+    if let Err(response) = authorize_request(&state, &headers).await {
+        return response;
+    }
+    Json(crate::lingjing_affinity::snapshot()).into_response()
+}
+
+/// Return the current 0008 warmup state when enabled. Older deployments receive 404 semantics
+/// through the disabled response, which lets rollout tooling probe safely.
+async fn lingjing_warmup(State(state): State<Arc<AppState>>, headers: http::HeaderMap) -> Response {
+    if let Err(response) = authorize_request(&state, &headers).await {
+        return response;
+    }
+    match crate::lingjing_warmup::state()
+        .filter(|s| s.cfg.warmup_mode != crate::lingjing_warmup::Mode::Off)
+    {
+        Some(warmup) => Json(warmup.snapshot()).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "lingjing warmup disabled"})),
+        )
+            .into_response(),
+    }
+}
+
+async fn lingjing_uncached(
+    State(state): State<Arc<AppState>>,
+    headers: http::HeaderMap,
+) -> Response {
+    if let Err(response) = authorize_request(&state, &headers).await {
+        return response;
+    }
+    match crate::lingjing_uncached::state() {
+        Some(load) => Json(load.snapshot()).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "lingjing uncached disabled"})),
+        )
+            .into_response(),
+    }
+}
+
+/// lingjing patch: receive session→worker affinities from a peer router (see lingjing_affinity.rs).
+async fn lingjing_affinity(
+    State(state): State<Arc<AppState>>,
+    headers: http::HeaderMap,
+    Json(items): Json<Vec<crate::lingjing_affinity::Affinity>>,
+) -> Response {
+    if let Err(response) = authorize_request(&state, &headers).await {
+        return response;
+    }
+    let applied = crate::lingjing_affinity::apply(&items);
+    Json(serde_json::json!({ "applied": applied })).into_response()
 }
 
 async fn get_loads(State(state): State<Arc<AppState>>, headers: http::HeaderMap) -> Response {
@@ -1014,6 +1093,12 @@ pub fn build_app_with_wasm_middleware(
         .route("/list_workers", get(list_workers))
         .route("/flush_cache", post(flush_cache))
         .route("/get_loads", get(get_loads))
+        .route(
+            "/lingjing/affinity",
+            post(lingjing_affinity).get(lingjing_affinity_snapshot),
+        )
+        .route("/lingjing/warmup", get(lingjing_warmup))
+        .route("/lingjing/uncached", get(lingjing_uncached))
         .route("/scheduling/diagnostics", get(scheduling_diagnostics))
         .route("/finish_session", post(finish_session));
 
@@ -1159,6 +1244,8 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
         app_context.client.clone(),
         app_context.router_config.api_key.clone(),
     );
+    crate::lingjing_warmup::start_from_env(app_context.worker_registry.clone());
+    crate::lingjing_uncached::start_from_env();
 
     // Create the appropriate router based on enable_igw flag
     let (router, router_manager): (Arc<dyn RouterTrait>, Option<Arc<RouterManager>>) =
@@ -1382,6 +1469,7 @@ async fn bind_listener(
     addr: &str,
     backlog: u32,
 ) -> std::io::Result<impl Listener<Io = TcpStream, Addr = SocketAddr>> {
+    crate::lingjing_affinity::start_from_env();
     let listener = bind_tcp_listener(addr, backlog).await?;
     Ok(listener.tap_io(|tcp| {
         if let Err(err) = tcp.set_nodelay(true) {

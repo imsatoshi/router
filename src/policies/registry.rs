@@ -336,6 +336,29 @@ impl PolicyRegistry {
         }
     }
 
+    /// Remove a worker from every cache-aware policy when the registry no longer
+    /// has a worker object from which to recover its model id.
+    pub fn remove_worker_from_cache_aware(&self, worker_url: &str) {
+        let clear = |policy: &Arc<dyn LoadBalancingPolicy>| {
+            if let Some(cache) = policy
+                .as_any()
+                .downcast_ref::<crate::policies::CacheAwarePolicy>()
+            {
+                cache.remove_worker_by_url(worker_url);
+            }
+        };
+        clear(&self.default_policy);
+        for policy in self.model_policies.read().unwrap().values() {
+            clear(policy);
+        }
+        if let Some(policy) = self.prefill_policy.read().unwrap().as_ref() {
+            clear(policy);
+        }
+        if let Some(policy) = self.decode_policy.read().unwrap().as_ref() {
+            clear(policy);
+        }
+    }
+
     /// Clear all policies (useful for testing). Policy rebuilds also drop
     /// every affinity binding recorded against the old policy set.
     pub fn clear(&self) {

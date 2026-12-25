@@ -381,6 +381,11 @@ impl RouterRelay {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn breaker(&self) -> &Breaker {
+        &self.breaker
+    }
+
     /// Decide how this body travels. The replica is already chosen.
     pub(crate) async fn plan<T: serde::Serialize>(&self, typed_req: &T, worker_url: &str) -> Plan {
         let Ok(body) = serde_json::to_vec(typed_req) else {
@@ -600,7 +605,7 @@ pub(crate) fn target_of(worker_url: &str) -> Option<String> {
     let url = url::Url::parse(worker_url).ok()?;
     if url.scheme() != "http"
         || !url.username().is_empty()
-        || url.path() != "/"
+        || !(url.path().is_empty() || url.path() == "/")
         || url.query().is_some()
     {
         return None;

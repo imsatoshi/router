@@ -598,6 +598,20 @@ pub(crate) mod tests {
                         Act::Hold => {}
                         Act::StartThenHold(bytes) => {
                             let _ = socket.write_all(bytes).await;
+                            loop {
+                                match read_request(&mut socket).await {
+                                    Some(captured) => {
+                                        let _ = req_tx.send(captured);
+                                        if socket.write_all(bytes).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    None => {
+                                        let _ = closed_tx.send(Instant::now());
+                                        return;
+                                    }
+                                }
+                            }
                         }
                         Act::Slow(first, second, end) => {
                             let _ = socket.write_all(first).await;

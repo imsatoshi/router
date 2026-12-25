@@ -126,6 +126,7 @@ struct RequestLoadState {
     kv_slot: Option<KvRequestSlot>,
     kv_attempt: Option<Arc<KvRouteAttempt>>,
     released: AtomicBool,
+    uncached: Mutex<Option<crate::lingjing_uncached::Reservation>>,
 }
 
 /// Owns an admitted attempt across dispatch and response consumption. Any
@@ -143,6 +144,7 @@ impl RequestLoadGuard {
                 kv_slot,
                 kv_attempt: None,
                 released: AtomicBool::new(false),
+                uncached: Mutex::new(None),
             }),
         }
     }
@@ -172,12 +174,28 @@ impl RequestLoadGuard {
                 kv_slot,
                 kv_attempt,
                 released: AtomicBool::new(false),
+                uncached: Mutex::new(None),
             }),
         }
     }
 
     fn tracks_worker(&self) -> bool {
         self.state.worker.is_some()
+    }
+
+    /// Attach optional 0009 token accounting to the selected attempt.
+    fn attach_uncached(&self, text: &str, headers: Option<&HeaderMap>) {
+        if let Some(reservation) = crate::lingjing_uncached::charge_selected(
+            text,
+            self.state.worker.as_ref().map(|w| w.url()).unwrap_or(""),
+            headers,
+        ) {
+            *self.state.uncached.lock() = Some(reservation);
+        }
+    }
+
+    fn first_chunk(&self) {
+        self.state.uncached.lock().take();
     }
 
     fn kv_attempt(&self) -> Option<Arc<KvRouteAttempt>> {
@@ -218,6 +236,7 @@ impl RequestLoadGuard {
         if let Some(slot) = &self.state.kv_slot {
             slot.release();
         }
+        self.state.uncached.lock().take();
         if let Some(worker) = &self.state.worker {
             worker.decrement_load();
             RouterMetrics::set_running_requests(worker.url(), worker.load());
@@ -1917,9 +1936,43 @@ impl Router {
             .as_any()
             .downcast_ref::<crate::policies::CacheAwarePolicy>()
         {
-            cache.select_worker_with_inputs(
-                available, token_ids, model_id, lora_name, cache_salt, "regular",
-            )?
+            let candidate_indices: Vec<usize> = available
+                .iter()
+                .enumerate()
+                .filter(|(_, worker)| !excluded_workers.iter().any(|url| url == worker.url()))
+                .map(|(index, _)| index)
+                .collect();
+            let candidate_workers: Vec<Arc<dyn Worker>> = candidate_indices
+                .iter()
+                .filter_map(|index| available.get(*index).cloned())
+                .collect();
+            if candidate_workers.is_empty() {
+                return None;
+            }
+            let no_token_input = match token_ids {
+                KvRequestTokens::Shared(ids) => ids.is_none_or(<[u32]>::is_empty),
+                KvRequestTokens::PerWorker(inputs) => inputs
+                    .values()
+                    .all(|prompts| prompts.is_empty() || prompts.iter().all(Vec::is_empty)),
+            };
+            if cache.lingjing_text_routing() || no_token_input {
+                let selected = cache.select_worker_with_headers(
+                    &candidate_workers,
+                    text,
+                    request_headers.as_ref(),
+                )?;
+                candidate_indices[selected]
+            } else {
+                let selected = cache.select_worker_with_inputs(
+                    &candidate_workers,
+                    token_ids,
+                    model_id,
+                    lora_name,
+                    cache_salt,
+                    "regular",
+                )?;
+                candidate_indices[selected]
+            }
         } else {
             policy.select_worker_with_headers(available, text, request_headers.as_ref())?
         };
@@ -2261,7 +2314,8 @@ impl Router {
                 let prepared_for_kv = prepared.is_some()
                     && matches!(pool, Some(crate::backend::WorkerPoolKind::Grpc));
                 let needs_http_input = !prepared_for_kv
-                    && (kv_ops.is_some() || policy.needs_cache_routing_key());
+                    && (kv_ops.is_some()
+                        || (policy.needs_cache_routing_key() && self.body_relay.is_none()));
                 let binding_skips_rpc = needs_http_input && excluded_workers.is_empty()
                     && affinity_key.as_ref().is_some_and(|key| {
                         kv_ops.is_some_and(|ops| {
@@ -2403,7 +2457,15 @@ impl Router {
                     self.select_worker_for_model(
                         model_id,
                         &workers,
-                        Some(if policy.needs_cache_routing_key() {
+                        Some(if policy
+                            .as_any()
+                            .downcast_ref::<crate::policies::CacheAwarePolicy>()
+                            .is_some_and(|cache| {
+                                cache.lingjing_text_routing() || kv_ops.is_none()
+                            })
+                        {
+                            text
+                        } else if policy.needs_cache_routing_key() {
                             cache_key.get_or_init(|| typed_req.extract_cache_routing_key())
                         } else {
                             text
@@ -2446,6 +2508,14 @@ impl Router {
                     kv_receipt,
                     policy.tracks_request_load() || program_completion.is_some(),
                 );
+                load.attach_uncached(text, headers);
+                if let Some(state) = crate::lingjing_warmup::state() {
+                    let body_bytes = headers
+                        .and_then(|headers| headers.get(http::header::CONTENT_LENGTH))
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(|value| value.parse::<u64>().ok());
+                    state.observe_route(text, worker.url(), body_bytes);
+                }
 
                 let retry_headers = headers.filter(|_| attempt > 0).and_then(|headers| {
                     let original = headers.get("x-request-id")?.to_str().ok()?;
@@ -2495,7 +2565,9 @@ impl Router {
                     // without a scheduler-pinned target. All ranks at the same
                     // endpoint share the failed connector.
                     if failure == crate::lingjing_forward::TransportFailure::BeforeSend
-                        && attempt == 0 && kv_ops.is_some() && program_completion.is_none()
+                        && attempt == 0
+                        && (kv_ops.is_some() || self.body_relay.is_some())
+                        && program_completion.is_none()
                         && self.connect_failover
                         && start.elapsed() < self.request_timeout
                         && workers.iter().any(|candidate| candidate.is_available() && candidate.base_url() != worker.base_url())
@@ -2759,6 +2831,7 @@ impl Router {
         // limited to the first ordinary typed Chat request so all other paths keep their bytes.
         let mut request_headers = headers;
         let fallback_headers: Option<HeaderMap>;
+        let mut relay_fallback_id: Option<HeaderValue> = None;
         let mut relay_body: Option<bytes::Bytes> = None;
         let mut relay_response: Option<(reqwest::Response, Instant)> = None;
         if route == "/v1/chat/completions"
@@ -2802,6 +2875,7 @@ impl Router {
                                     {
                                         let mut updated = original.clone();
                                         updated.insert("x-request-id", request_id);
+                                        relay_fallback_id = updated.get("x-request-id").cloned();
                                         fallback_headers = Some(updated);
                                         request_headers = fallback_headers.as_ref();
                                     }
@@ -2887,6 +2961,8 @@ impl Router {
             for (name, value) in &forwarded {
                 if *name != CONTENT_TYPE
                     && *name != CONTENT_LENGTH
+                    && !(relay_fallback_id.is_some()
+                        && *name == http::header::HeaderName::from_static("x-request-id"))
                     && !(strip_usage && *name == http::header::ACCEPT_ENCODING)
                     && !header_utils::TRACE_HEADER_NAMES
                         .iter()
@@ -2895,6 +2971,10 @@ impl Router {
                     request_builder = request_builder.header(name, value);
                 }
             }
+        }
+
+        if let Some(request_id) = relay_fallback_id.as_ref() {
+            request_builder = request_builder.header("x-request-id", request_id);
         }
 
         // Add X-data-parallel-rank header for DP-aware routing
@@ -2945,11 +3025,10 @@ impl Router {
                         UnavailableReason::RequestError,
                     );
                 }
+                let error_text = e.without_url();
                 error!(
                     "Failed to send typed request worker_url={} route={} error={}",
-                    worker_url,
-                    route,
-                    e.without_url()
+                    worker_url, route, error_text
                 );
                 let mut response =
                     (StatusCode::INTERNAL_SERVER_ERROR, "Worker request failed").into_response();
@@ -3039,7 +3118,7 @@ impl Router {
             }
 
             response
-        } else if load_incremented {
+        } else if load_incremented && status.is_success() {
             let mut completion_output = completion.map(|input| input.output_observer(status));
             // The forwarding task and response body share one cleanup receipt.
             let completion = if status.is_success() {
@@ -3080,7 +3159,19 @@ impl Router {
                 let mut usage_stripper = strip_usage.then(SseUsageStripper::default);
                 let mut first_sse = true;
                 let mut stream_succeeded = true;
-                while let Some(chunk) = stream.next().await {
+                loop {
+                    let chunk = tokio::select! {
+                        biased;
+                        _ = tx.closed() => {
+                            // The client dropped the response while the worker
+                            // stream is idle. Stop pulling without waiting for
+                            // another upstream chunk.
+                            stream_succeeded = false;
+                            break;
+                        }
+                        chunk = stream.next() => chunk,
+                    };
+                    let Some(chunk) = chunk else { break };
                     match chunk {
                         Ok(bytes) => {
                             if completion_echo.is_none() {
@@ -3088,6 +3179,10 @@ impl Router {
                             }
                             if first_sse {
                                 first_sse = false;
+                                // 0009 prefill accounting ends when the first
+                                // upstream chunk is observed, while the worker
+                                // request reservation remains until stream end.
+                                producer_load.first_chunk();
                                 let first_ms = t_send.elapsed().as_secs_f64() * 1000.0;
                                 if stages_on {
                                     let stages = http_stages_json(http_ttfb_ms, first_ms);
@@ -3174,6 +3269,13 @@ impl Router {
             hold_request_load_with_output_frame(response, load, Some(producer), output_frame)
         } else {
             // For requests without load tracking, just stream
+            // A tracked non-2xx response is an error body. Release its
+            // reservation before returning so retry admission does not see a
+            // failed worker as busy. The producer may still use the guard for
+            // uncached first-chunk bookkeeping, but its worker slot is empty.
+            if load_incremented {
+                load.release();
+            }
             // Preserve headers for streaming response
             let mut response_headers = header_utils::preserve_response_headers(res.headers());
             // Ensure we set the correct content-type for SSE
@@ -3196,11 +3298,24 @@ impl Router {
                 let mut stream = stream;
                 let mut first_sse = true;
                 let mut stream_succeeded = true;
-                while let Some(chunk) = stream.next().await {
+                loop {
+                    let chunk = tokio::select! {
+                        biased;
+                        _ = tx.closed() => {
+                            // The client dropped the response while the worker
+                            // stream is idle. Stop pulling without waiting for
+                            // another upstream chunk.
+                            stream_succeeded = false;
+                            break;
+                        }
+                        chunk = stream.next() => chunk,
+                    };
+                    let Some(chunk) = chunk else { break };
                     match chunk {
                         Ok(bytes) => {
                             if first_sse {
                                 first_sse = false;
+                                load.first_chunk();
                                 let first_ms = t_send.elapsed().as_secs_f64() * 1000.0;
                                 if stages_on {
                                     let stages = http_stages_json(http_ttfb_ms, first_ms);
@@ -3397,6 +3512,9 @@ impl Router {
                                 .with_worker_api_key(worker_api_key.clone());
 
                         let worker_arc = Arc::new(new_worker);
+                        // lingjing 0008: classify scale-out before the worker is routable.
+                        let warming =
+                            self.lingjing_worker_adding(worker_arc.model_id(), worker_url);
                         self.worker_registry.register(worker_arc.clone());
                         self.register_kv_target(
                             worker_arc.as_ref(),
@@ -3417,6 +3535,9 @@ impl Router {
                                 let model_workers =
                                     self.worker_registry.get_by_model_fast(model_id);
                                 cache_aware.init_workers(&model_workers);
+                                if warming {
+                                    cache_aware.lingjing_seed_credit(worker_url, &model_workers);
+                                }
                             }
                         }
                     }
@@ -3443,7 +3564,58 @@ impl Router {
         }
     }
 
+    /// lingjing 0008 state of the policy serving `model_id`; None for other policies and while
+    /// every feature is off.
+    fn lingjing_warmup(&self, model_id: &str) -> Option<Arc<crate::lingjing_warmup::State>> {
+        self.policy_registry
+            .get_policy_or_default(model_id)
+            .as_any()
+            .downcast_ref::<crate::policies::CacheAwarePolicy>()
+            .and_then(|policy| policy.lingjing_warmup().cloned())
+    }
+
+    fn lingjing_worker_adding(&self, model_id: &str, worker_url: &str) -> bool {
+        self.lingjing_warmup(model_id).is_some_and(|state| {
+            let current = self.worker_registry.get_by_model_fast(model_id).len();
+            state.on_worker_adding(model_id, worker_url, current)
+        })
+    }
+
+    /// lingjing 0008: `POST /remove_worker?keep_affinity=1`, used by health eviction: the worker
+    /// may come back, so a warming worker stays warming. With the feature on the worker leaves
+    /// the table and its tenants stay in the tree; one that never returns is cleaned up by the
+    /// retention TTL or by a later plain `remove_worker`.
+    pub fn remove_worker_keep_affinity(&self, worker_url: &str) {
+        use crate::lingjing_warmup::{record_keep_affinity, Mode};
+        let Some(worker) = self.worker_registry.get_by_url(worker_url) else {
+            return self.remove_worker(worker_url);
+        };
+        let model_id = worker.model_id().to_string();
+        let Some(state) = self.lingjing_warmup(&model_id) else {
+            return self.remove_worker(worker_url);
+        };
+        let current = self.worker_registry.get_by_model_fast(&model_id).len();
+        state.on_worker_removed(&model_id, worker_url, current, true);
+        if state.cfg.keep_affinity != Mode::On || self.intra_node_data_parallel_size > 1 {
+            if state.cfg.keep_affinity == Mode::Shadow {
+                record_keep_affinity("would_retain", worker_url);
+            }
+            return self.remove_worker_inner(worker_url, false);
+        }
+        state.retain(worker_url);
+        if self.worker_registry.remove_by_url(worker_url).is_some() {
+            self.frontend.remove_worker(worker_url);
+            self.policy_registry.on_worker_removed(&model_id);
+            RouterMetrics::set_active_workers(self.worker_registry.get_all().len());
+            record_keep_affinity("retained", worker_url);
+        }
+    }
+
     pub fn remove_worker(&self, worker_url: &str) {
+        self.remove_worker_inner(worker_url, true)
+    }
+
+    fn remove_worker_inner(&self, worker_url: &str, track: bool) {
         if self.intra_node_data_parallel_size > 1 {
             // remove dp-aware workers in a prefix-matching fashion
             // without contacting the remote worker
@@ -3496,6 +3668,17 @@ impl Router {
             let model_id = if let Some(worker) = self.worker_registry.get_by_url(worker_url) {
                 worker.model_id().to_string()
             } else {
+                if track {
+                    if let Some(state) = crate::lingjing_warmup::state() {
+                        state.forget(worker_url);
+                        if state.take_retained(worker_url) {
+                            crate::lingjing_affinity::remove_tenant(worker_url);
+                            self.policy_registry
+                                .remove_worker_from_cache_aware(worker_url);
+                            crate::lingjing_warmup::record_keep_affinity("cleared", worker_url);
+                        }
+                    }
+                }
                 warn!("Worker {} not found, skipping removal", worker_url);
                 return;
             };
@@ -3511,14 +3694,21 @@ impl Router {
                 self.remove_kv_workers(std::slice::from_ref(&removed));
             }
 
-            // If the model is using cache aware policy, remove the worker from the tree
-            if let Some(policy) = self.policy_registry.get_policy(&model_id) {
-                if let Some(cache_aware) = policy
-                    .as_any()
-                    .downcast_ref::<crate::policies::CacheAwarePolicy>()
-                {
-                    cache_aware.remove_worker_by_url(worker_url);
-                    info!("Removed worker from cache-aware tree: {}", worker_url);
+            // A keep-affinity eviction leaves the tenant in the tree so a returning
+            // worker can reclaim its sessions. Plain removal clears it.
+            if track {
+                if let Some(state) = crate::lingjing_warmup::state() {
+                    state.forget(worker_url);
+                    state.take_retained(worker_url);
+                }
+                if let Some(policy) = self.policy_registry.get_policy(&model_id) {
+                    if let Some(cache_aware) = policy
+                        .as_any()
+                        .downcast_ref::<crate::policies::CacheAwarePolicy>()
+                    {
+                        cache_aware.remove_worker_by_url(worker_url);
+                        info!("Removed worker from cache-aware tree: {}", worker_url);
+                    }
                 }
             }
         }
@@ -3686,6 +3876,10 @@ impl WorkerManagement for Router {
 
     fn remove_worker(&self, worker_url: &str) {
         Router::remove_worker(self, worker_url)
+    }
+
+    fn remove_worker_keep_affinity(&self, worker_url: &str) {
+        Router::remove_worker_keep_affinity(self, worker_url)
     }
 
     fn get_worker_urls(&self) -> Vec<String> {
@@ -4091,6 +4285,12 @@ impl RouterTrait for Router {
         } else {
             None
         };
+        let uncached_text = body
+            .get("session_params")
+            .and_then(|params| params.get("session_id"))
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| request_text.as_deref())
+            .unwrap_or("");
         let is_stream = body
             .get("stream")
             .and_then(serde_json::Value::as_bool)
@@ -4124,7 +4324,7 @@ impl RouterTrait for Router {
             .filter(|_| wants_kv_key)
             .map(|identity| AffinityKey::from_identity(identity, model_id.unwrap_or("default")));
         let http_inputs = if *method == Method::POST
-            && (kv_ops.is_some() || policy.needs_cache_routing_key())
+            && kv_ops.is_some()
             && !affinity_key.as_ref().is_some_and(|key| {
                 kv_ops.is_some_and(|ops| ops.has_affinity(&workers, lora_name, cache_salt, key))
             }) {
@@ -4301,6 +4501,16 @@ impl RouterTrait for Router {
             policy.tracks_request_load() || program_completion.is_some() || kv_receipt.is_some();
         let load = load_tracked
             .then(|| RequestLoadGuard::from_selection(worker.clone(), kv_receipt, true));
+        if let Some(load) = &load {
+            load.attach_uncached(uncached_text, headers);
+        }
+        if let Some(state) = crate::lingjing_warmup::state() {
+            let body_bytes = headers
+                .and_then(|headers| headers.get(http::header::CONTENT_LENGTH))
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<u64>().ok());
+            state.observe_route(uncached_text, worker.url(), body_bytes);
+        }
         let kv_attempt = load.as_ref().and_then(RequestLoadGuard::kv_attempt);
 
         let (body, mut transfers) = if let Some(epd) = &self.epd {
@@ -5899,8 +6109,15 @@ mod tests {
 
         let mut fixture = completion_response_fixture().await;
         let router = Arc::get_mut(&mut fixture.router).unwrap();
-        router.policy_registry =
-            Arc::new(PolicyRegistry::new(crate::config::PolicyConfig::RoundRobin));
+        router.policy_registry = Arc::new(PolicyRegistry::new(
+            crate::config::PolicyConfig::CacheAware {
+                cache_threshold: 0.3,
+                balance_abs_threshold: 64,
+                balance_rel_threshold: 1.5,
+                eviction_interval_secs: 0,
+                max_tree_size: 1 << 20,
+            },
+        ));
         let dropped = Arc::new(AtomicBool::new(false));
         let raw = bytes::Bytes::from_owner(RawOwner {
             bytes: serde_json::to_vec(
@@ -7462,7 +7679,9 @@ mod tests {
             worker_startup_check_interval_secs: 1,
             intra_node_data_parallel_size: 1,
             api_key: None,
-            client: Client::new(),
+            client: crate::lingjing_forward::observe_client(Client::builder().no_proxy())
+                .build()
+                .unwrap(),
             retry_config: RetryConfig::default(),
             request_timeout: Duration::from_secs(30),
             connect_failover: true,
@@ -7500,7 +7719,9 @@ mod tests {
             worker_startup_check_interval_secs: 1,
             intra_node_data_parallel_size: 1,
             api_key: None,
-            client: Client::new(),
+            client: crate::lingjing_forward::observe_client(Client::builder().no_proxy())
+                .build()
+                .unwrap(),
             retry_config: RetryConfig::default(),
             request_timeout: Duration::from_secs(30),
             connect_failover: true,
@@ -11021,5 +11242,983 @@ mod tests {
         assert!(captured.body.len() > 1000);
         relay_server.stop.unwrap().send(()).unwrap();
         let _ = relay_server.done.await;
+    }
+
+    // 0018 router-level integration fixtures. These intentionally use the
+    // router's normal registry and retry path, while the relay server fixture
+    // supplies real TCP framing.
+    const OK_STREAM: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+
+    struct AdmissionFixture {
+        router: Router,
+        workers: Vec<Arc<dyn Worker>>,
+    }
+
+    fn admission_router(
+        urls: &[String],
+        _reject_header: bool,
+        max_retries: u32,
+    ) -> AdmissionFixture {
+        let worker_registry = Arc::new(WorkerRegistry::new());
+        let workers: Vec<Arc<dyn Worker>> = urls
+            .iter()
+            .map(|u| {
+                let worker: Arc<dyn Worker> =
+                    Arc::new(BasicWorker::new(u.clone(), WorkerType::Regular));
+                worker_registry.register(worker.clone());
+                worker
+            })
+            .collect();
+        let mut router = create_test_regular_router();
+        router.worker_registry = worker_registry;
+        router.policy_registry = Arc::new(PolicyRegistry::new(
+            crate::config::PolicyConfig::CacheAware {
+                cache_threshold: 0.3,
+                balance_abs_threshold: 64,
+                balance_rel_threshold: 1.5,
+                eviction_interval_secs: 0,
+                max_tree_size: 1 << 20,
+            },
+        ));
+        router.retry_config = RetryConfig {
+            max_retries,
+            initial_backoff_ms: 1,
+            max_backoff_ms: 1,
+            backoff_multiplier: 1.0,
+            jitter_factor: 0.0,
+        };
+        AdmissionFixture { router, workers }
+    }
+
+    // ── 0018: body relay (lingjing_body_relay/client.rs) ──
+
+    use crate::lingjing_body_relay::client::{
+        Breaker, Config as RelayConfig, Outcome as RelayOutcome, RouterRelay,
+    };
+    use crate::lingjing_body_relay::server::tests::{fake_engine, start_relay, test_config, Act};
+    use crate::lingjing_body_relay::Mode as RelayMode;
+    use crate::lingjing_body_relay::{
+        ORIGIN_HEADER as RELAY_ORIGIN, TARGET_HEADER as RELAY_TARGET,
+    };
+
+    fn relay_text() -> String {
+        "body relay routing text ".repeat(200)
+    }
+
+    fn relay_req(stream: bool) -> GenerateRequest {
+        serde_json::from_value(serde_json::json!({"text": relay_text(), "stream": stream})).unwrap()
+    }
+
+    fn with_relay(
+        urls: &[String],
+        relay_url: &str,
+        max_retries: u32,
+        breaker: Breaker,
+        (min_bytes, max_bytes): (usize, usize),
+        mode: RelayMode,
+    ) -> (AdmissionFixture, Arc<RouterRelay>) {
+        let mut f = admission_router(urls, false, max_retries);
+        let default = f.router.policy_registry.get_default_policy();
+        let policy = default
+            .as_any()
+            .downcast_ref::<crate::policies::CacheAwarePolicy>()
+            .unwrap_or_else(|| {
+                panic!(
+                    "body relay fixtures use cache-aware routing, got {}",
+                    default.name()
+                )
+            });
+        for worker in &f.workers {
+            policy.add_worker(worker.as_ref());
+        }
+        policy.commit_placement(f.workers[0].model_id(), &relay_text(), &urls[0]);
+        let relay = Arc::new(
+            RouterRelay::new(
+                RelayConfig {
+                    mode,
+                    url: Some(relay_url.to_string()),
+                    min_bytes,
+                    max_bytes,
+                },
+                Duration::from_secs(10),
+                breaker,
+            )
+            .unwrap(),
+        );
+        f.router.body_relay = Some(relay.clone());
+        (f, relay)
+    }
+
+    const ALL: (usize, usize) = (0, 1 << 20);
+
+    fn rid(id: &str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert("x-request-id", HeaderValue::from_str(id).unwrap());
+        h.insert("authorization", HeaderValue::from_static("Bearer k"));
+        h
+    }
+
+    fn header_of(head: &str, name: &str) -> Option<String> {
+        head.lines().find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.trim()
+                .eq_ignore_ascii_case(name)
+                .then(|| v.trim().to_string())
+        })
+    }
+
+    fn drain<T>(rx: &mut tokio::sync::mpsc::UnboundedReceiver<T>) -> Vec<T> {
+        let mut got = Vec::new();
+        while let Ok(c) = rx.try_recv() {
+            got.push(c);
+        }
+        got
+    }
+
+    fn reply(status: &str, marker: &str) -> &'static [u8] {
+        Box::leak(
+            format!("HTTP/1.1 {status}\r\n{marker}content-length: 0\r\nconnection: close\r\n\r\n")
+                .into_boxed_str(),
+        )
+        .as_bytes()
+    }
+
+    fn refused() -> (tokio::net::TcpSocket, String) {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let url = format!("http://{}", socket.local_addr().unwrap());
+        (socket, url)
+    }
+
+    async fn chat(
+        f: &AdmissionFixture,
+        headers: &HeaderMap,
+        req: &GenerateRequest,
+    ) -> (StatusCode, bytes::Bytes) {
+        let response = f
+            .router
+            .route_typed_request(Some(headers), req, "/v1/chat/completions", None)
+            .await;
+        let status = response.status();
+        assert!(
+            response.headers().get(RELAY_ORIGIN).is_none(),
+            "the marker never reaches the client"
+        );
+        (
+            status,
+            to_bytes(response.into_body(), 1 << 20).await.unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn relay_off_shadow_and_skips_send_exactly_what_0017_sends() {
+        let mut engine = fake_engine(Act::Reply(OK_STREAM)).await;
+        let url = format!("http://{}", engine.addr);
+        // Contacting the relay would fall back with a `-d` request ID and change the bytes.
+        let (_closed, relay_url) = refused();
+        let headers = rid("same-1");
+        let mut plain = admission_router(&[url.clone()], false, 1);
+        plain.router.body_relay = Some(Arc::new(
+            RouterRelay::new(
+                RelayConfig {
+                    mode: RelayMode::Off,
+                    url: None,
+                    min_bytes: 0,
+                    max_bytes: 1 << 20,
+                },
+                Duration::from_secs(10),
+                Breaker::default(),
+            )
+            .unwrap(),
+        ));
+        assert_eq!(
+            chat(&plain, &headers, &relay_req(false)).await.0,
+            StatusCode::OK
+        );
+        let reference = engine.requests.recv().await.unwrap();
+        for (name, mode, sizes, open) in [
+            ("shadow", RelayMode::Shadow, ALL, false),
+            ("below min", RelayMode::On, (1 << 20, 2 << 20), false),
+            ("above max", RelayMode::On, (0, 100), false),
+            ("breaker open", RelayMode::On, ALL, true),
+        ] {
+            let (f, relay) = with_relay(
+                &[url.clone()],
+                &relay_url,
+                1,
+                Breaker::new(1, Duration::from_secs(60)),
+                sizes,
+                mode,
+            );
+            if open {
+                relay.breaker().record(false, RelayOutcome::Failure);
+            }
+            assert_eq!(
+                chat(&f, &headers, &relay_req(false)).await.0,
+                StatusCode::OK,
+                "{name}"
+            );
+            let got = engine.requests.recv().await.unwrap();
+            assert_eq!(got.head, reference.head, "{name}: request head");
+            assert!(got.body == reference.body, "{name}: request body");
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_delivers_the_same_bytes_and_passes_the_engine_answer_through() {
+        const SSE: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: 29\r\nconnection: close\r\n\r\ndata: {\"x\":1}\n\ndata: [DONE]\n\n";
+        for (stream, answer, want) in [
+            (false, OK_STREAM, &b"{}"[..]),
+            (true, SSE, &b"data: {\"x\":1}\n\ndata: [DONE]\n\n"[..]),
+        ] {
+            let mut engine = fake_engine(Act::Reply(answer)).await;
+            let url = format!("http://{}", engine.addr);
+            let relay = start_relay(test_config(engine.addr.port())).await;
+            let headers = rid("relay-1");
+            let plain = admission_router(&[url.clone()], false, 1);
+            chat(&plain, &headers, &relay_req(stream)).await;
+            let direct = engine.requests.recv().await.unwrap();
+
+            let (f, router_relay) = with_relay(
+                &[url.clone()],
+                &relay.url,
+                1,
+                Breaker::default(),
+                ALL,
+                RelayMode::On,
+            );
+            let (status, body) = chat(&f, &headers, &relay_req(stream)).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body.as_ref(), want);
+            let via = engine.requests.recv().await.unwrap();
+            assert!(
+                via.body == direct.body,
+                "engine body differs through the relay"
+            );
+            assert_eq!(
+                header_of(&via.head, "x-request-id").as_deref(),
+                Some("relay-1")
+            );
+            assert_eq!(
+                header_of(&via.head, "authorization").as_deref(),
+                Some("Bearer k")
+            );
+            assert_eq!(
+                header_of(&via.head, "content-length"),
+                header_of(&direct.head, "content-length")
+            );
+            assert!(header_of(&via.head, "content-encoding").is_none());
+            assert!(!via.head.to_ascii_lowercase().contains("x-lingjing-relay"));
+            assert_eq!(f.workers[0].load(), 0);
+            assert!(!router_relay.breaker().is_open());
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_connect_failure_goes_direct_to_the_same_replica() {
+        let (_closed, relay_url) = refused();
+        let mut a = fake_engine(Act::Reply(OK_STREAM)).await;
+        let mut b = fake_engine(Act::Reply(OK_STREAM)).await;
+        let urls = [format!("http://{}", a.addr), format!("http://{}", b.addr)];
+        let (f, _) = with_relay(&urls, &relay_url, 3, Breaker::default(), ALL, RelayMode::On);
+        assert_eq!(
+            chat(&f, &rid("cf-1"), &relay_req(false)).await.0,
+            StatusCode::OK
+        );
+        let got = drain(&mut a.requests);
+        assert_eq!(got.len(), 1, "the chosen replica, directly");
+        assert_eq!(
+            header_of(&got[0].head, "x-request-id").as_deref(),
+            Some("cf-1-d")
+        );
+        assert!(header_of(&got[0].head, "content-encoding").is_none());
+        assert!(
+            drain(&mut b.requests).is_empty(),
+            "no switch to another replica"
+        );
+        assert!(f.workers.iter().all(|w| w.load() == 0));
+        assert_eq!(f.workers[0].circuit_breaker().failure_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn relay_pre_forward_marker_goes_direct_to_the_same_replica() {
+        let mut relay = fake_engine(Act::Reply(reply(
+            "503 Service Unavailable",
+            "x-lingjing-relay-error: pre-forward;reason=overloaded\r\n",
+        )))
+        .await;
+        let mut a = fake_engine(Act::Reply(OK_STREAM)).await;
+        let mut b = fake_engine(Act::Reply(OK_STREAM)).await;
+        let urls = [format!("http://{}", a.addr), format!("http://{}", b.addr)];
+        let (f, _) = with_relay(
+            &urls,
+            &format!("http://{}", relay.addr),
+            3,
+            Breaker::default(),
+            ALL,
+            RelayMode::On,
+        );
+        assert_eq!(
+            chat(&f, &rid("pf-1"), &relay_req(false)).await.0,
+            StatusCode::OK
+        );
+        let sent = drain(&mut relay.requests);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            header_of(&sent[0].head, "content-encoding").as_deref(),
+            Some("zstd")
+        );
+        assert_eq!(
+            header_of(&sent[0].head, RELAY_TARGET),
+            Some(a.addr.to_string())
+        );
+        assert_eq!(
+            header_of(&sent[0].head, "x-request-id").as_deref(),
+            Some("pf-1")
+        );
+        let got = drain(&mut a.requests);
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            header_of(&got[0].head, "x-request-id").as_deref(),
+            Some("pf-1-d")
+        );
+        let limits = crate::lingjing_body_relay::Limits {
+            max_decompressed: 1 << 20,
+            max_window_log: 25,
+        };
+        assert!(
+            crate::lingjing_body_relay::decompress(&sent[0].body, limits).unwrap() == got[0].body
+        );
+        assert!(drain(&mut b.requests).is_empty());
+        assert!(f.workers.iter().all(|w| w.load() == 0));
+    }
+
+    #[tokio::test]
+    async fn relay_failures_are_never_replayed_nor_held_against_the_replica() {
+        for (name, act) in [
+            ("closed after the request", Act::Close),
+            ("no marker", Act::Reply(reply("413 Payload Too Large", ""))),
+            (
+                "post-forward",
+                Act::Reply(reply(
+                    "502 Bad Gateway",
+                    "x-lingjing-relay-error: post-forward;reason=upstream_error\r\n",
+                )),
+            ),
+            (
+                "forged marker value",
+                Act::Reply(reply("200 OK", "x-lingjing-relay-origin: engine?\r\n")),
+            ),
+            (
+                "engine headers, then the relay hangs up",
+                Act::Reply(CUT_ANSWER),
+            ),
+        ] {
+            let mut relay = fake_engine(act).await;
+            let mut a = fake_engine(Act::Reply(OK_STREAM)).await;
+            let mut b = fake_engine(Act::Reply(OK_STREAM)).await;
+            let urls = [format!("http://{}", a.addr), format!("http://{}", b.addr)];
+            let (f, router_relay) = with_relay(
+                &urls,
+                &format!("http://{}", relay.addr),
+                3,
+                Breaker::new(100, Duration::from_secs(60)),
+                ALL,
+                RelayMode::On,
+            );
+            // More failures than the replica circuit breaker tolerates.
+            for i in 0..6 {
+                let (status, _) = chat(&f, &rid(&format!("u-{i}")), &relay_req(false)).await;
+                assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{name}");
+            }
+            assert_eq!(
+                drain(&mut relay.requests).len(),
+                6,
+                "{name}: one relay attempt per request, no retry"
+            );
+            assert!(
+                drain(&mut a.requests).is_empty(),
+                "{name}: unknown delivery is never replayed"
+            );
+            assert!(
+                drain(&mut b.requests).is_empty(),
+                "{name}: nor sent to another replica"
+            );
+            assert_eq!(
+                f.workers[0].circuit_breaker().failure_count(),
+                0,
+                "{name}: replica breaker untouched"
+            );
+            assert!(f.workers[0].is_available(), "{name}");
+            assert!(f.workers.iter().all(|w| w.load() == 0), "{name}");
+            assert!(!router_relay.breaker().is_open(), "{name}");
+            // The replica still takes requests that do not use the relay.
+            let small: GenerateRequest =
+                serde_json::from_value(serde_json::json!({"text": relay_text()})).unwrap();
+            let mut f = f;
+            f.router.body_relay = None;
+            assert_eq!(
+                chat(&f, &rid("small"), &small).await.0,
+                StatusCode::OK,
+                "{name}"
+            );
+            let direct = drain(&mut a.requests);
+            assert_eq!(
+                direct
+                    .iter()
+                    .filter(|request| request.head.starts_with("POST /v1/chat/completions HTTP"))
+                    .count(),
+                1,
+                "{name}"
+            );
+        }
+    }
+
+    /// A non-streaming engine answer whose body stops after a few bytes; `CUT_ANSWER` is the
+    /// same answer as the relay would pass it on.
+    const CUT_ENGINE: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 100\r\nconnection: close\r\n\r\n{\"id\":";
+    const CUT_ANSWER: &[u8] = b"HTTP/1.1 200 OK\r\nx-lingjing-relay-origin: engine\r\ncontent-type: application/json\r\ncontent-length: 100\r\nconnection: close\r\n\r\n{\"id\":";
+
+    #[tokio::test]
+    async fn relay_cut_answers_are_unknown_and_not_held_against_the_replica() {
+        // Through a real relay the router cannot tell who cut the answer: the relay or the engine.
+        let mut a = fake_engine(Act::Reply(CUT_ENGINE)).await;
+        let relay = start_relay(test_config(a.addr.port())).await;
+        let urls = [format!("http://{}", a.addr)];
+        let (f, router_relay) = with_relay(
+            &urls,
+            &relay.url,
+            3,
+            Breaker::new(100, Duration::from_secs(60)),
+            ALL,
+            RelayMode::On,
+        );
+        for i in 0..6 {
+            let (status, body) = chat(&f, &rid(&format!("cut-{i}")), &relay_req(false)).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body:?}");
+        }
+        let got = drain(&mut a.requests);
+        assert_eq!(
+            got.len(),
+            6,
+            "each request reaches the engine once, through the relay"
+        );
+        assert!(got
+            .iter()
+            .all(|c| !header_of(&c.head, "x-request-id").unwrap().ends_with("-d")));
+        assert_eq!(
+            f.workers[0].circuit_breaker().failure_count(),
+            0,
+            "replica breaker untouched"
+        );
+        assert!(f.workers[0].is_available());
+        assert!(f.workers.iter().all(|w| w.load() == 0));
+        assert!(!router_relay.breaker().is_open());
+        // Control: the same cut answer sent directly is the replica's failure, as in 0017.
+        let mut f = f;
+        f.router.body_relay = None;
+        assert_eq!(
+            chat(&f, &rid("cut-direct"), &relay_req(false)).await.0,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        let direct = drain(&mut a.requests);
+        assert_eq!(
+            direct
+                .iter()
+                .filter(|request| request.head.starts_with("POST /v1/chat/completions HTTP"))
+                .count(),
+            1,
+            "not replayed"
+        );
+        assert_eq!(f.workers[0].circuit_breaker().failure_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn relay_connections_idle_past_the_pool_limit_are_not_reused() {
+        // A relay whose node vanished leaves pooled connections that look alive; only recently
+        // used ones may be picked up again (see POOL_IDLE).
+        let mut relay = fake_engine(Act::StartThenHold(
+            b"HTTP/1.1 200 OK\r\nx-lingjing-relay-origin: engine\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{}",
+        ))
+        .await;
+        let a = fake_engine(Act::Reply(OK_STREAM)).await;
+        let urls = [format!("http://{}", a.addr)];
+        let (f, _) = with_relay(
+            &urls,
+            &format!("http://{}", relay.addr),
+            1,
+            Breaker::default(),
+            ALL,
+            RelayMode::On,
+        );
+        // README 0018: only connections used in the last 3 s are reused.
+        let idle = Duration::from_secs(3);
+        assert_eq!(
+            chat(&f, &rid("pool-1"), &relay_req(false)).await.0,
+            StatusCode::OK
+        );
+        tokio::time::sleep(idle / 3).await;
+        assert_eq!(
+            chat(&f, &rid("pool-2"), &relay_req(false)).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            drain(&mut relay.accepted).len(),
+            1,
+            "a recently used connection is reused"
+        );
+        tokio::time::sleep(idle + Duration::from_millis(500)).await;
+        assert_eq!(
+            chat(&f, &rid("pool-3"), &relay_req(false)).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            drain(&mut relay.accepted).len(),
+            1,
+            "an idle one is not: new connection"
+        );
+        assert_eq!(drain(&mut relay.requests).len(), 3);
+    }
+
+    #[tokio::test]
+    async fn relay_engine_answers_count_for_the_replica_and_retry_directly() {
+        let mut relay = fake_engine(Act::Reply(reply(
+            "503 Service Unavailable",
+            "x-lingjing-relay-origin: engine\r\n",
+        )))
+        .await;
+        let mut a = fake_engine(Act::Reply(
+            b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+        ))
+        .await;
+        let urls = [format!("http://{}", a.addr)];
+        let (f, _) = with_relay(
+            &urls,
+            &format!("http://{}", relay.addr),
+            2,
+            Breaker::default(),
+            ALL,
+            RelayMode::On,
+        );
+        let (status, _) = chat(&f, &rid("eng-1"), &relay_req(false)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            drain(&mut relay.requests).len(),
+            1,
+            "at most one relay attempt per request"
+        );
+        let direct = drain(&mut a.requests);
+        assert_eq!(direct.len(), 1);
+        assert_eq!(
+            header_of(&direct[0].head, "x-request-id").as_deref(),
+            Some("eng-1-r1")
+        );
+        assert_eq!(
+            f.workers[0].circuit_breaker().failure_count(),
+            2,
+            "both engine 503s count"
+        );
+    }
+
+    #[tokio::test]
+    async fn relay_breaker_opens_bypasses_and_probes_once() {
+        let mut relay = fake_engine(Act::Reply(reply(
+            "503 Service Unavailable",
+            "x-lingjing-relay-error: pre-forward;reason=overloaded\r\n",
+        )))
+        .await;
+        let mut a = fake_engine(Act::Reply(OK_STREAM)).await;
+        let urls = [format!("http://{}", a.addr)];
+        let (f, router_relay) = with_relay(
+            &urls,
+            &format!("http://{}", relay.addr),
+            1,
+            Breaker::new(3, Duration::from_millis(300)),
+            ALL,
+            RelayMode::On,
+        );
+        for _ in 0..5 {
+            assert_eq!(
+                chat(&f, &rid("br"), &relay_req(false)).await.0,
+                StatusCode::OK
+            );
+        }
+        assert_eq!(
+            drain(&mut relay.requests).len(),
+            3,
+            "open after three consecutive failures"
+        );
+        assert_eq!(
+            drain(&mut a.requests).len(),
+            5,
+            "every request still served"
+        );
+        assert!(router_relay.breaker().is_open());
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        chat(&f, &rid("probe"), &relay_req(false)).await;
+        chat(&f, &rid("after"), &relay_req(false)).await;
+        assert_eq!(
+            drain(&mut relay.requests).len(),
+            1,
+            "one probe, which failed and reopened"
+        );
+
+        // An unreachable engine is not the relay's fault.
+        let mut relay = fake_engine(Act::Reply(reply(
+            "502 Bad Gateway",
+            "x-lingjing-relay-error: pre-forward;reason=engine_unreachable\r\n",
+        )))
+        .await;
+        let (f, router_relay) = with_relay(
+            &urls,
+            &format!("http://{}", relay.addr),
+            1,
+            Breaker::new(3, Duration::from_secs(60)),
+            ALL,
+            RelayMode::On,
+        );
+        for _ in 0..5 {
+            assert_eq!(
+                chat(&f, &rid("eu"), &relay_req(false)).await.0,
+                StatusCode::OK
+            );
+        }
+        assert_eq!(drain(&mut relay.requests).len(), 5);
+        assert!(!router_relay.breaker().is_open());
+    }
+
+    #[tokio::test]
+    async fn relay_skips_oversized_and_incompressible_bodies() {
+        let mut relay = fake_engine(Act::Reply(OK_STREAM)).await;
+        let mut a = fake_engine(Act::Reply(OK_STREAM)).await;
+        let urls = [format!("http://{}", a.addr)];
+        let (f, _) = with_relay(
+            &urls,
+            &format!("http://{}", relay.addr),
+            1,
+            Breaker::default(),
+            (0, 1000),
+            RelayMode::On,
+        );
+        assert_eq!(
+            chat(&f, &rid("big"), &relay_req(false)).await.0,
+            StatusCode::OK
+        );
+        // A tiny body: the frame overhead makes it larger than 90% of the original.
+        let tiny: GenerateRequest =
+            serde_json::from_value(serde_json::json!({"text": "hi"})).unwrap();
+        assert_eq!(chat(&f, &rid("tiny"), &tiny).await.0, StatusCode::OK);
+        assert!(drain(&mut relay.requests).is_empty());
+        assert_eq!(drain(&mut a.requests).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn relay_fallback_then_connect_failure_uses_the_backup_directly() {
+        let mut relay = fake_engine(Act::Reply(reply(
+            "503 Service Unavailable",
+            "x-lingjing-relay-error: pre-forward;reason=shutting_down\r\n",
+        )))
+        .await;
+        let (_closed, first) = refused();
+        let mut b = fake_engine(Act::Reply(OK_STREAM)).await;
+        let urls = [first, format!("http://{}", b.addr)];
+        let (f, _) = with_relay(
+            &urls,
+            &format!("http://{}", relay.addr),
+            1,
+            Breaker::default(),
+            ALL,
+            RelayMode::On,
+        );
+        assert_eq!(
+            chat(&f, &rid("fb-1"), &relay_req(false)).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            drain(&mut relay.requests).len(),
+            1,
+            "the relay is used once per request"
+        );
+        let got = drain(&mut b.requests);
+        assert_eq!(
+            got.len(),
+            1,
+            "0013 failover after the direct connect failure"
+        );
+        assert_eq!(
+            header_of(&got[0].head, "x-request-id").as_deref(),
+            Some("fb-1-r1")
+        );
+        assert!(
+            header_of(&got[0].head, "content-encoding").is_none(),
+            "the backup gets it directly"
+        );
+        assert!(f.workers.iter().all(|w| w.load() == 0));
+    }
+
+    /// Answer every request with `head` after recording the chosen worker's load.
+    async fn load_probe(
+        slot: Arc<std::sync::OnceLock<Arc<dyn Worker>>>,
+        seen: Arc<std::sync::Mutex<Vec<usize>>>,
+        head: &'static [u8],
+    ) -> String {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let (slot, seen) = (slot.clone(), seen.clone());
+                tokio::spawn(async move {
+                    if crate::lingjing_body_relay::server::tests::read_request(&mut socket)
+                        .await
+                        .is_none()
+                    {
+                        return;
+                    }
+                    seen.lock()
+                        .unwrap()
+                        .push(slot.get().map(|w| w.load()).unwrap_or(usize::MAX));
+                    let _ = socket.write_all(head).await;
+                });
+            }
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn relay_attempt_and_fallback_share_one_load_reservation() {
+        let slot = Arc::new(std::sync::OnceLock::new());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let relay_url = load_probe(
+            slot.clone(),
+            seen.clone(),
+            reply(
+                "503 Service Unavailable",
+                "x-lingjing-relay-error: pre-forward;reason=overloaded\r\n",
+            ),
+        )
+        .await;
+        let engine_url = load_probe(slot.clone(), seen.clone(), OK_STREAM).await;
+        let (f, _) = with_relay(
+            &[engine_url],
+            &relay_url,
+            1,
+            Breaker::default(),
+            ALL,
+            RelayMode::On,
+        );
+        let _ = slot.set(f.workers[0].clone());
+        for stream in [false, true] {
+            assert_eq!(
+                chat(&f, &rid("load"), &relay_req(stream)).await.0,
+                StatusCode::OK
+            );
+            assert_eq!(f.workers[0].load(), 0);
+        }
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![1, 1, 1, 1],
+            "relay attempt and direct fallback each saw exactly one"
+        );
+    }
+
+    #[tokio::test]
+    async fn relay_client_disconnect_closes_the_relay_connection() {
+        for stream in [false, true] {
+            let mut relay = fake_engine(Act::Hold).await;
+            let a = fake_engine(Act::Reply(OK_STREAM)).await;
+            let urls = [format!("http://{}", a.addr)];
+            let (f, router_relay) = with_relay(
+                &urls,
+                &format!("http://{}", relay.addr),
+                1,
+                Breaker::new(1, Duration::from_secs(60)),
+                ALL,
+                RelayMode::On,
+            );
+            let headers = rid("gone");
+            let req = relay_req(stream);
+            let mut routed = Box::pin(f.router.route_typed_request(
+                Some(&headers),
+                &req,
+                "/v1/chat/completions",
+                None,
+            ));
+            tokio::select! {
+                _ = &mut routed => panic!("the relay never answers"),
+                _ = relay.requests.recv() => {}
+            }
+            assert_eq!(f.workers[0].load(), 1);
+            let dropped = std::time::Instant::now();
+            drop(routed);
+            let closed = tokio::time::timeout(Duration::from_millis(500), relay.closed.recv())
+                .await
+                .expect("relay connection closed within 500 ms")
+                .unwrap();
+            assert!(closed.duration_since(dropped) < Duration::from_millis(500));
+            assert_eq!(f.workers[0].load(), 0);
+            assert!(
+                !router_relay.breaker().is_open(),
+                "a cancelled request is not a relay failure"
+            );
+        }
+    }
+
+    // 0003: an idle upstream stream must notice a dropped client without
+    // waiting for another worker chunk. This is the behavior supplied by
+    // upstream #470's bounded forwarder and retained in the direct producer.
+    async fn stalled_stream_disconnect_0003(tracked: bool, between_chunks: bool) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (stopped_tx, stopped_rx) = tokio::sync::oneshot::channel();
+        let backend = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut byte = [0u8; 1];
+            while !request.ends_with(b"\r\n\r\n") {
+                if socket.read(&mut byte).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                request.push(byte[0]);
+            }
+            let mut body = Vec::new();
+            if let Some(length) = String::from_utf8_lossy(&request).lines().find_map(|line| {
+                line.to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+            }) {
+                body.resize(length, 0);
+                socket.read_exact(&mut body).await.unwrap();
+            }
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            if between_chunks {
+                socket.write_all(b"3\r\none\r\n").await.unwrap();
+            }
+            let n = socket.read(&mut byte).await.unwrap_or(0);
+            let _ = stopped_tx.send(n);
+        });
+
+        let router = create_test_regular_router();
+        let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(url.clone(), WorkerType::Regular));
+        router.worker_registry.register(worker.clone());
+        let request: crate::protocols::spec::GenerateRequest =
+            serde_json::from_value(serde_json::json!({"text":"owned test", "stream":true}))
+                .unwrap();
+        let response = router
+            .send_typed_request(
+                &request,
+                TypedDispatch {
+                    attempt: 0,
+                    headers: None,
+                    route: "/generate",
+                    worker_url: &url,
+                    is_stream: true,
+                    completion: None,
+                    load: RequestLoadGuard::from_selection(worker.clone(), None, tracked),
+                    prepared: None,
+                    request_body: None,
+                    timeout: None,
+                },
+                None,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        drop(response);
+        let stopped = tokio::time::timeout(Duration::from_secs(2), stopped_rx)
+            .await
+            .expect("stalled upstream must close after client drop")
+            .unwrap();
+        backend.abort();
+        let _ = backend.await;
+        assert_eq!(stopped, 0);
+        assert_eq!(worker.load(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_stalled_stream_disconnect_before_tracked_0003() {
+        stalled_stream_disconnect_0003(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn test_stalled_stream_disconnect_between_tracked_0003() {
+        stalled_stream_disconnect_0003(true, true).await;
+    }
+
+    #[tokio::test]
+    async fn test_stalled_stream_disconnect_before_untracked_0003() {
+        stalled_stream_disconnect_0003(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn test_stalled_stream_disconnect_between_untracked_0003() {
+        stalled_stream_disconnect_0003(false, true).await;
+    }
+
+    #[tokio::test]
+    async fn test_non_2xx_stream_releases_load_before_returning_0005() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut byte = [0u8; 1];
+            while !request.ends_with(b"\r\n\r\n") {
+                if socket.read(&mut byte).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                request.push(byte[0]);
+            }
+            socket
+                .write_all(
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        let router = create_test_regular_router();
+        let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(url.clone(), WorkerType::Regular));
+        router.worker_registry.register(worker.clone());
+        worker.increment_load(); // unrelated request remains in flight
+        let request: crate::protocols::spec::GenerateRequest =
+            serde_json::from_value(serde_json::json!({"text":"error stream", "stream":true}))
+                .unwrap();
+        let response = router
+            .send_typed_request(
+                &request,
+                TypedDispatch {
+                    attempt: 0,
+                    headers: None,
+                    route: "/generate",
+                    worker_url: &url,
+                    is_stream: true,
+                    completion: None,
+                    load: RequestLoadGuard::from_selection(worker.clone(), None, true),
+                    prepared: None,
+                    request_body: None,
+                    timeout: None,
+                },
+                None,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            worker.load(),
+            1,
+            "non-2xx stream reservation must release synchronously"
+        );
+        drop(response);
+        server.abort();
+        let _ = server.await;
     }
 }

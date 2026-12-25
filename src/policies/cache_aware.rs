@@ -119,6 +119,9 @@ impl CacheAwarePolicy {
     pub fn with_config(config: CacheAwareConfig) -> Self {
         let trees = Arc::new(DashMap::<String, Arc<Tree>>::new());
 
+        // lingjing patch: let peer routers' affinities reach these trees.
+        crate::lingjing_affinity::register_trees(Arc::clone(&trees));
+
         // Start background eviction thread if configured
         let eviction_handle = if config.eviction_interval_secs > 0 {
             let trees_clone = Arc::clone(&trees);
@@ -148,6 +151,127 @@ impl CacheAwarePolicy {
             trees,
             eviction_handle,
         }
+    }
+
+    /// Process-wide 0008 state. A policy-local override is unnecessary in production because
+    /// router startup reads the environment once, while the global lookup keeps tests isolated.
+    pub(crate) fn lingjing_warmup(&self) -> Option<&'static Arc<crate::lingjing_warmup::State>> {
+        crate::lingjing_warmup::state()
+    }
+
+    /// 0008 keeps the session-aware text path when one of its routing features is enabled.
+    /// With every 0008 switch off, the current token/KV preparation path remains unchanged.
+    pub(crate) fn lingjing_text_routing(&self) -> bool {
+        crate::lingjing_affinity::enabled()
+            || self.lingjing_warmup().is_some_and(|state| {
+                state.cfg.warmup_mode != crate::lingjing_warmup::Mode::Off
+                    || state.cfg.keep_hit != crate::lingjing_warmup::Mode::Off
+                    || state.cfg.keep_affinity != crate::lingjing_warmup::Mode::Off
+                    || state.cfg.exact_session != crate::lingjing_warmup::Mode::Off
+                    || state.cfg.route_quality != crate::lingjing_warmup::Mode::Off
+            })
+    }
+
+    /// Seed a newly warming worker with the current mean tree size. This is intentionally best
+    /// effort because workers can be registered concurrently with policy initialization.
+    pub(crate) fn lingjing_seed_credit(&self, url: &str, workers: &[Arc<dyn Worker>]) {
+        let (Some(state), Some(first)) = (self.lingjing_warmup(), workers.first()) else {
+            return;
+        };
+        // A worker can be registered before `/v1/models` has supplied its final
+        // model label. Sum the existing trees so a scale-out still receives the
+        // old fleet's credit during that short discovery window.
+        let held = |worker: &str| {
+            self.trees
+                .iter()
+                .map(|tree| tree.value().tenant_char_count.get(worker).map_or(0, |n| *n))
+                .sum::<usize>()
+        };
+        let _ = first;
+        let others: Vec<usize> = workers
+            .iter()
+            .filter(|w| w.url() != url)
+            .map(|w| held(w.url()))
+            .collect();
+        let mean = others
+            .iter()
+            .sum::<usize>()
+            .checked_div(others.len())
+            .unwrap_or(0);
+        state.set_credit(url, mean.saturating_sub(held(url)));
+    }
+
+    fn lingjing_false_hit(&self, text: &str, result: &PrefixMatchResult) -> bool {
+        self.lingjing_warmup().is_some_and(|state| {
+            state.cfg.exact_session == crate::lingjing_warmup::Mode::On
+                && crate::lingjing_warmup::is_session_hash(text)
+                && result.matched_char_count < result.input_char_count
+        })
+    }
+
+    fn lingjing_hit_target(
+        &self,
+        tree: &Tree,
+        text: &str,
+        tenant: &str,
+        workers: &[Arc<dyn Worker>],
+    ) -> Option<usize> {
+        let usable = |url: &str| {
+            workers
+                .iter()
+                .position(|w| w.url() == url)
+                .filter(|&idx| workers[idx].is_healthy())
+        };
+        if let Some(idx) = usable(tenant) {
+            return Some(idx);
+        }
+        let Some(state) = self
+            .lingjing_warmup()
+            .filter(|s| s.cfg.keep_affinity == crate::lingjing_warmup::Mode::On)
+        else {
+            return None;
+        };
+        if let Some(last) = state.last_turn(text) {
+            if last.worker != tenant {
+                if let Some(idx) = usable(&last.worker) {
+                    return Some(idx);
+                }
+            }
+        }
+        state.retain(tenant);
+        tree.matched_tenants(text).iter().find_map(|id| usable(id))
+    }
+
+    fn lingjing_pick_new(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        healthy: &[usize],
+        tree: &Tree,
+        placement: crate::lingjing_warmup::Placement,
+    ) -> Option<usize> {
+        let mut ranked = healthy.to_vec();
+        let state = self.lingjing_warmup();
+        ranked.sort_by_key(|&idx| {
+            let held = tree
+                .tenant_char_count
+                .get(workers[idx].url())
+                .map_or(0, |n| *n);
+            let credit = state.map_or(0, |s| s.credit(workers[idx].url()));
+            (workers[idx].load(), held + credit)
+        });
+        let pick = |ids: &[usize]| Self::least_loaded_by_tree_size(workers, ids, tree);
+        state.map_or_else(
+            || pick(&ranked),
+            |s| {
+                s.place(
+                    workers,
+                    &ranked,
+                    placement,
+                    |url| crate::lingjing_load::state().is_some_and(|l| l.is_saturated(url)),
+                    pick,
+                )
+            },
+        )
     }
 
     /// Select by the product of text-prefix affinity and current KV headroom.
@@ -464,6 +588,7 @@ impl CacheAwarePolicy {
                 .entry(model_id.to_owned())
                 .or_insert_with(|| Arc::new(Tree::new()))
                 .insert(text, workers[min_load_idx].url());
+            crate::lingjing_affinity::publish(model_id, text, workers[min_load_idx].url());
         }
 
         Self::record_selection(workers, min_load_idx);
@@ -489,6 +614,34 @@ impl CacheAwarePolicy {
 
     fn least_loaded(workers: &[Arc<dyn Worker>], healthy: &[usize]) -> Option<usize> {
         Self::pick_least_loaded(healthy.iter().map(|&idx| (idx, workers[idx].load())))
+    }
+
+    /// Low-affinity cache misses use the worker load first and the amount of
+    /// prefix history held by that worker as the second key. This preserves the
+    /// local tie-break from 0001 while retaining upstream's random choice when
+    /// both keys are equal.
+    fn least_loaded_by_tree_size(
+        workers: &[Arc<dyn Worker>],
+        healthy: &[usize],
+        tree: &Tree,
+    ) -> Option<usize> {
+        let mut min_key = (usize::MAX, usize::MAX);
+        let mut tied = Vec::new();
+        for &idx in healthy {
+            let held = tree
+                .tenant_char_count
+                .get(workers[idx].url())
+                .map_or(0, |count| *count);
+            let key = (workers[idx].load(), held);
+            if key < min_key {
+                min_key = key;
+                tied.clear();
+            }
+            if key == min_key {
+                tied.push(idx);
+            }
+        }
+        pick_tied(&tied)
     }
 
     /// Picks uniformly among the `(id, load)` candidates with the lowest load
@@ -523,6 +676,7 @@ impl CacheAwarePolicy {
         healthy: &[usize],
         affinity: Option<&PrefixMatchResult>,
         text: &str,
+        tree: Option<&Tree>,
     ) -> Option<(usize, bool)> {
         let Some(result) = affinity else {
             let idx = *healthy.get(rand::rng().random_range(0..healthy.len()))?;
@@ -540,7 +694,11 @@ impl CacheAwarePolicy {
             }
             return Self::least_loaded(workers, healthy).map(|idx| (idx, true));
         }
-        Self::least_loaded(workers, healthy).map(|idx| (idx, false))
+        tree.map_or_else(
+            || Self::least_loaded(workers, healthy),
+            |tree| Self::least_loaded_by_tree_size(workers, healthy, tree),
+        )
+        .map(|idx| (idx, false))
     }
 
     fn record_selection(workers: &[Arc<dyn Worker>], idx: usize) {
@@ -597,7 +755,7 @@ impl CacheAwarePolicy {
         let (idx, stale) = if imbalanced {
             (Self::least_loaded(workers, &healthy)?, false)
         } else {
-            self.choose_from_affinity(workers, &healthy, affinity.as_ref(), text)?
+            self.choose_from_affinity(workers, &healthy, affinity.as_ref(), text, tree.as_deref())?
         };
         let reservation = commit(idx);
         drop(selection);
@@ -627,12 +785,50 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
         &self,
         workers: &[Arc<dyn Worker>],
         request_text: Option<&str>,
-        _headers: Option<&RequestHeaders>,
+        headers: Option<&RequestHeaders>,
     ) -> Option<usize> {
         let healthy = get_healthy_worker_indices(workers);
         let model_id = normalize_model_key(workers[*healthy.first()?].model_id());
+        let warmup = self.lingjing_warmup();
+        let placement = warmup.map_or_else(Default::default, |state| {
+            crate::lingjing_warmup::Placement::from_headers(
+                headers,
+                state.cfg.warmup_mode != crate::lingjing_warmup::Mode::Off,
+            )
+        });
         let (min, max) = self.load_range(workers, &healthy);
         if self.is_imbalanced(min, max) {
+            if let Some(state) = warmup {
+                let text = request_text.unwrap_or("");
+                if let Some(tree) = self.trees.get(model_id).map(|e| e.value().clone()) {
+                    let result = tree.prefix_match_with_counts(text);
+                    let hit = result.input_char_count > 0
+                        && cache_routing::match_rate(
+                            text,
+                            result.matched_char_count,
+                            result.input_char_count,
+                        ) > self.config.cache_threshold
+                        && !self.lingjing_false_hit(text, &result);
+                    if hit {
+                        if let Some(idx) =
+                            self.lingjing_hit_target(&tree, text, result.tenant.as_ref(), workers)
+                        {
+                            let saturated = crate::lingjing_load::state()
+                                .is_some_and(|load| load.is_saturated(workers[idx].url()));
+                            if !saturated && state.cfg.keep_hit == crate::lingjing_warmup::Mode::On
+                            {
+                                crate::lingjing_warmup::record_imbalance(
+                                    "kept_hit",
+                                    workers[idx].url(),
+                                );
+                                Self::record_selection(workers, idx);
+                                state.observe_route(text, workers[idx].url(), placement.body_bytes);
+                                return Some(idx);
+                            }
+                        }
+                    }
+                }
+            }
             return self.select_worker_min_load(
                 workers,
                 request_text,
@@ -655,13 +851,34 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
                 .clone(),
         };
         let affinity = tree.prefix_match_with_counts(text);
-        let (idx, stale) = self.choose_from_affinity(workers, &healthy, Some(&affinity), text)?;
+        let threshold_hit =
+            cache_routing::match_rate(text, affinity.matched_char_count, affinity.input_char_count)
+                > self.config.cache_threshold;
+        let is_hit = threshold_hit && !self.lingjing_false_hit(text, &affinity);
+        let selected = if is_hit {
+            self.lingjing_hit_target(&tree, text, affinity.tenant.as_ref(), workers)
+                .or_else(|| self.lingjing_pick_new(workers, &healthy, &tree, placement))
+        } else {
+            self.lingjing_pick_new(workers, &healthy, &tree, placement)
+        }?;
+        let idx = selected;
+        let stale = is_hit && workers[idx].url() != affinity.tenant.as_ref();
+        let keep_unavailable_hit = is_hit
+            && self
+                .lingjing_warmup()
+                .is_some_and(|state| state.cfg.keep_affinity == crate::lingjing_warmup::Mode::On);
         if stale {
-            tree.remove_tenant(affinity.tenant.as_ref());
+            if !keep_unavailable_hit {
+                tree.remove_tenant(affinity.tenant.as_ref());
+            }
         } else {
             tree.insert(text, workers[idx].url());
+            crate::lingjing_affinity::publish(model_id, text, workers[idx].url());
         }
         Self::record_selection(workers, idx);
+        if let Some(state) = warmup {
+            state.observe_route(text, workers[idx].url(), placement.body_bytes);
+        }
         Some(idx)
     }
 
@@ -1254,6 +1471,33 @@ mod tests {
     }
 
     #[test]
+    fn low_match_load_ties_use_tree_size_before_random_tie_break() {
+        // 0001's second key prevents a new conversation from piling onto the
+        // worker that already owns the most prefix history. Equal load and
+        // equal history still use the upstream random tie-break.
+        let (policy, workers) = cache_fixture(2, CacheAwareConfig::default());
+        let first_text = "system:alpha conversation one";
+        let first = policy
+            .select_worker_with_headers(&workers, Some(first_text), None)
+            .expect("first cold request selects a worker");
+        let second_text = "system:beta conversation two";
+        let second = policy
+            .select_worker_with_headers(&workers, Some(second_text), None)
+            .expect("second cold request selects a worker");
+        assert_ne!(
+            first, second,
+            "tree-size tie-break must spread cold prompts"
+        );
+
+        let follow_up = format!("{first_text}\nuser:next turn");
+        assert_eq!(
+            policy.select_worker_with_headers(&workers, Some(&follow_up), None),
+            Some(first),
+            "a follow-up retaining the prefix stays on its original worker"
+        );
+    }
+
+    #[test]
     fn equal_prefix_matches_spread_ties_and_keep_the_match() {
         let (policy, workers) = cache_fixture(3, CacheAwareConfig::default());
         let ids = [7; 8];
@@ -1404,13 +1648,25 @@ mod tests {
         // Both observations precede the changed load and health state.
         let pending = WorkerLoadGuard::new(workers[0].as_ref());
         assert_eq!(
-            policy.choose_from_affinity(&workers, &[0, 1], Some(&cold), "unrelated text"),
+            policy.choose_from_affinity(
+                &workers,
+                &[0, 1],
+                Some(&cold),
+                "unrelated text",
+                Some(&tree)
+            ),
             Some((1, false))
         );
         workers[0].set_healthy(false);
         let healthy = get_healthy_worker_indices(&workers);
         assert_eq!(
-            policy.choose_from_affinity(&workers, &healthy, Some(&warm), "warm conversation"),
+            policy.choose_from_affinity(
+                &workers,
+                &healthy,
+                Some(&warm),
+                "warm conversation",
+                Some(&tree),
+            ),
             Some((1, true))
         );
         drop(pending);

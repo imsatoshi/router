@@ -13,6 +13,10 @@ use std::sync::{
 };
 use uuid::Uuid;
 
+/// Health-check cycles between drift corrections. Reservation-tracked requests
+/// can span a cycle, so the reset is guarded by `reset_drifted_loads`.
+const LOAD_RESET_INTERVAL: u64 = 10;
+
 /// Unique identifier for a worker
 #[derive(Debug, Clone, Hash, Eq, PartialEq)]
 pub struct WorkerId(String);
@@ -478,6 +482,7 @@ impl WorkerRegistry {
         let handle = tokio::spawn(async move {
             let mut interval =
                 tokio::time::interval(tokio::time::Duration::from_secs(check_interval_secs));
+            let mut check_count = 0_u64;
 
             loop {
                 interval.tick().await;
@@ -502,11 +507,36 @@ impl WorkerRegistry {
                         revision.fetch_add(1, Ordering::AcqRel);
                     }
                 }
+                check_count = check_count.saturating_add(1);
+                if check_count.is_multiple_of(LOAD_RESET_INTERVAL) {
+                    reset_drifted_loads(&workers);
+                }
             }
         });
 
         crate::core::HealthChecker::new(handle, shutdown)
     }
+}
+
+/// Clear load values only when every worker is near idle. An unconditional
+/// periodic reset can erase an in-flight reservation and make its later
+/// release decrement a newer request's count.
+pub(crate) fn reset_drifted_loads(workers: &[Arc<dyn crate::core::Worker>]) -> bool {
+    let max_load = workers
+        .iter()
+        .map(|worker| worker.load())
+        .max()
+        .unwrap_or(0);
+    if max_load > 2 {
+        tracing::debug!(max_load, "Skipping worker load drift reset while busy");
+        return false;
+    }
+    for worker in workers {
+        worker.reset_load();
+        RouterMetrics::set_running_requests(worker.url(), 0);
+    }
+    tracing::debug!(max_load, "Reset worker load drift");
+    true
 }
 
 impl Default for WorkerRegistry {
@@ -876,5 +906,28 @@ mod tests {
         let llama_workers_after = registry.get_by_model_fast("llama-3");
         assert_eq!(llama_workers_after.len(), 1);
         assert_eq!(llama_workers_after[0].url(), "http://worker2:8080");
+    }
+
+    #[test]
+    fn drift_reset_spares_busy_workers_and_clears_near_idle_drift() {
+        let busy: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            "http://busy:8000".into(),
+            WorkerType::Regular,
+        ));
+        let idle: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            "http://idle:8000".into(),
+            WorkerType::Regular,
+        ));
+        for _ in 0..3 {
+            busy.increment_load();
+        }
+        idle.increment_load();
+        assert!(!reset_drifted_loads(&[busy.clone(), idle.clone()]));
+        assert_eq!((busy.load(), idle.load()), (3, 1));
+
+        busy.decrement_load();
+        busy.decrement_load();
+        assert!(reset_drifted_loads(&[busy.clone(), idle.clone()]));
+        assert_eq!((busy.load(), idle.load()), (0, 0));
     }
 }

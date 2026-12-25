@@ -3,10 +3,13 @@
 use pyo3::prelude::*;
 pub mod backend;
 pub mod config;
+pub mod lingjing_affinity;
 pub mod lingjing_body_relay;
 mod lingjing_forward;
 mod lingjing_load;
 mod lingjing_request_log;
+pub mod lingjing_uncached;
+pub mod lingjing_warmup;
 pub mod logging;
 use std::collections::HashMap;
 

@@ -16,7 +16,7 @@ use http_body::{Body as HttpBody, Frame, SizeHint};
 
 use crate::middleware::RequestId;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     Off,
     Errors,
@@ -174,7 +174,9 @@ pub(crate) async fn log_request(req: Request, next: Next) -> Response {
             .ok()
             .and_then(|value| value.parse().ok())
             .unwrap_or(5_000);
-        (mode, Duration::from_millis(slow_ms))
+        let slow = Duration::from_millis(slow_ms);
+        tracing::info!(?mode, slow_ms, "lingjing request log configuration");
+        (mode, slow)
     });
     if mode == Mode::Off || !tracing::enabled!(tracing::Level::INFO) {
         return next.run(req).await;

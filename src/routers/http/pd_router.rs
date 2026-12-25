@@ -2433,6 +2433,94 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn discovered_pd_prefixes_stick_to_separate_prefill_ranks() {
+        // 0017 / platform-deploy 312e8f11: PD discovery must keep the
+        // discovered rank in the role affinity tree. Register decode first to
+        // exercise the same ordering used by dynamic discovery.
+        let router = create_test_pd_router_with_dp(4);
+        let prefill = Arc::new(crate::policies::CacheAwarePolicy::with_config(
+            crate::policies::CacheAwareConfig {
+                eviction_interval_secs: 0,
+                balance_abs_threshold: 32,
+                balance_rel_threshold: 1.1,
+                ..Default::default()
+            },
+        ));
+        router.policy_registry.set_prefill_policy(prefill.clone());
+        router
+            .policy_registry
+            .set_decode_policy(Arc::new(crate::policies::PowerOfTwoPolicy::new()));
+
+        for (url, role) in [
+            ("http://decode:8200", WorkerType::Decode),
+            (
+                "http://prefill:7200",
+                WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+            ),
+        ] {
+            for worker in build_dp_workers(url, 4, role, &router.circuit_breaker_config, None, None)
+                .expect("DP worker expansion")
+            {
+                router.register_and_notify(worker);
+            }
+        }
+
+        let prefill_workers = router.worker_registry.get_prefill_workers();
+        let decode_workers = router.worker_registry.get_decode_workers();
+        assert_eq!((prefill_workers.len(), decode_workers.len()), (4, 4));
+        let decode = router.policy_registry.get_decode_policy();
+        let headers = HashMap::from([("content-type".to_owned(), "application/json".to_owned())]);
+        let mut cold_ranks = HashSet::new();
+        for prefix in ["A", "B", "C", "D"] {
+            let text = json!({
+                "messages": [{"role": "user", "content": prefix.repeat(2048)}]
+            })
+            .to_string();
+            let mut ranks = Vec::new();
+            for _ in 0..10 {
+                let pi = prefill
+                    .select_worker_with_headers(&prefill_workers, Some(&text), Some(&headers))
+                    .expect("prefill rank selection");
+                let di = decode
+                    .select_worker_with_headers(&decode_workers, Some(&text), Some(&headers))
+                    .expect("decode rank selection");
+                ranks.push(prefill_workers[pi].dp_rank().expect("prefill rank"));
+                assert!(decode_workers[di].dp_rank().is_some());
+            }
+            assert!(
+                ranks.iter().all(|rank| *rank == ranks[0]),
+                "{prefix}: {ranks:?}"
+            );
+            let tenant = prefill_workers
+                .iter()
+                .find(|worker| worker.dp_rank() == Some(ranks[0]))
+                .expect("selected prefill rank")
+                .url();
+            assert!(prefill.tenant_prefix_credit(&text, tenant) > 0);
+            assert!(
+                cold_ranks.insert(ranks[0]),
+                "cold prefix {prefix} reused a rank"
+            );
+        }
+
+        let text = "another cold prompt";
+        let pi = prefill
+            .select_worker_with_headers(&prefill_workers, Some(text), Some(&headers))
+            .expect("cold prompt selection");
+        router
+            .remove_prefill_server(prefill_workers[pi].url())
+            .await
+            .expect("remove selected prefill rank");
+        assert_eq!(
+            prefill.tenant_prefix_credit(text, prefill_workers[pi].url()),
+            0,
+            "removed rank retained role affinity"
+        );
+    }
+
     /// Which role's policy, worker shape, and remove endpoint the shared
     /// eviction core drives.
     #[derive(Clone, Copy)]
