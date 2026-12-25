@@ -285,6 +285,19 @@ impl LoadState {
             .is_some_and(|r| r.saturated && r.fresh(Instant::now(), self.cfg.fresh_window()))
     }
 
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    pub(crate) fn force(&self, url: &str, saturated: bool) {
+        let mut replicas = self.replicas.lock().unwrap_or_else(|e| e.into_inner());
+        let replica = replicas.entry(url.to_string()).or_default();
+        replica.last_ok = Some(Instant::now());
+        replica.saturated_now = saturated;
+        replica.saturated = saturated;
+        replica.hot = if saturated { HYSTERESIS } else { 0 };
+        replica.cold = if saturated { 0 } else { HYSTERESIS };
+        self.any_saturated
+            .store(replicas.values().any(|r| r.saturated), Ordering::Relaxed);
+    }
+
     /// Every available replica must be both freshly sampled and saturated.
     pub(crate) fn all_fresh_saturated(&self, registry: &WorkerRegistry) -> bool {
         let available: Vec<_> = http_workers(registry)
@@ -385,6 +398,41 @@ static STARTED: AtomicBool = AtomicBool::new(false);
 /// The process-wide state, when the feature is enabled.
 pub fn state() -> Option<&'static Arc<LoadState>> {
     STATE.get()
+}
+
+/// Placement of a new session: the policy's `best` choice, or an unsaturated alternative.
+pub fn place_new_session(
+    state: Option<&LoadState>,
+    workers: &[Arc<dyn Worker>],
+    candidates: &[usize],
+    abs_threshold: usize,
+) -> Option<usize> {
+    let best = *candidates.first()?;
+    let Some(state) = state else {
+        return Some(best);
+    };
+    if !state.any_saturated() || !state.is_saturated(workers[best].url()) {
+        return Some(best);
+    }
+    let Some(alt) = candidates
+        .iter()
+        .copied()
+        .find(|&idx| !state.is_saturated(workers[idx].url()))
+    else {
+        return Some(best);
+    };
+    let (alt_load, best_load) = (workers[alt].load(), workers[best].load());
+    let max = state.cfg.max_num_seqs;
+    if (max > 0 && alt_load >= max) || alt_load >= best_load + abs_threshold.max(1) {
+        return Some(best);
+    }
+    if !state.cfg.avoid_saturated {
+        metrics::counter!("vllm_router_lingjing_new_session_would_avoid_saturated_total")
+            .increment(1);
+        return Some(best);
+    }
+    metrics::counter!("vllm_router_lingjing_new_session_avoided_saturated_total").increment(1);
+    Some(alt)
 }
 
 /// Start the sampler from the environment (idempotent).

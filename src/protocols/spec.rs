@@ -554,7 +554,7 @@ impl ChatCompletionRequest {
     /// the messages are short and the tool schemas are large.
     fn cache_routing_text(&self) -> String {
         let mut parts = self.schema_routing_parts();
-        parts.extend(self.message_routing_parts(true));
+        parts.extend(self.message_routing_parts_with_options(true, false));
         if parts.is_empty() {
             return self.extract_text_for_routing();
         }
@@ -562,6 +562,14 @@ impl ChatCompletionRequest {
     }
 
     fn message_routing_parts(&self, include_other: bool) -> Vec<String> {
+        self.message_routing_parts_with_options(include_other, true)
+    }
+
+    fn message_routing_parts_with_options(
+        &self,
+        include_other: bool,
+        trim_content: bool,
+    ) -> Vec<String> {
         let mut parts = Vec::new();
         for raw in &self.messages {
             let Ok(message) = serde_json::from_value::<ChatMessage>(raw.clone()) else {
@@ -570,12 +578,18 @@ impl ChatCompletionRequest {
             match &message {
                 ChatMessage::System { content, .. } => {
                     for text in content.routing_texts() {
-                        parts.push(format!("system:{}", text.trim()));
+                        parts.push(format!(
+                            "system:{}",
+                            if trim_content { text.trim() } else { text }
+                        ));
                     }
                 }
                 ChatMessage::User { content, .. } => {
                     for text in content.routing_texts() {
-                        parts.push(format!("user:{}", text.trim()));
+                        parts.push(format!(
+                            "user:{}",
+                            if trim_content { text.trim() } else { text }
+                        ));
                     }
                 }
                 ChatMessage::Assistant {
@@ -586,7 +600,10 @@ impl ChatCompletionRequest {
                 } => {
                     if let Some(content) = content {
                         for text in content.routing_texts() {
-                            parts.push(format!("assistant:{}", text.trim()));
+                            parts.push(format!(
+                                "assistant:{}",
+                                if trim_content { text.trim() } else { text }
+                            ));
                         }
                     }
                     if let Some(calls) = tool_calls {
@@ -616,21 +633,28 @@ impl ChatCompletionRequest {
                 }
                 ChatMessage::Tool { content, .. } => {
                     if let Some(text) = content.as_str() {
-                        if !text.trim().is_empty() {
-                            parts.push(format!("tool:{}", text.trim()));
+                        let value = if trim_content { text.trim() } else { text };
+                        if !value.is_empty() {
+                            parts.push(format!("tool:{}", value));
                         }
                     } else if let Some(items) = content.as_array() {
                         for item in items {
                             if let Some(text) = item.get("text").and_then(Value::as_str) {
-                                if !text.trim().is_empty() {
-                                    parts.push(format!("tool:{}", text.trim()));
+                                let value = if trim_content { text.trim() } else { text };
+                                if !value.is_empty() {
+                                    parts.push(format!("tool:{}", value));
                                 }
                             }
                         }
                     }
                 }
                 ChatMessage::Function { content, name, .. } if !content.trim().is_empty() => {
-                    parts.push(format!("function:{}:{}", name.trim(), content.trim()));
+                    let value = if trim_content {
+                        content.trim()
+                    } else {
+                        content
+                    };
+                    parts.push(format!("function:{}:{}", name.trim(), value));
                 }
                 ChatMessage::Other(value) if include_other => {
                     parts.push(format!("other:{value}"));

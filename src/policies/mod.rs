@@ -303,12 +303,37 @@ pub(crate) fn normalize_model_key(model_id: &str) -> &str {
     }
 }
 
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+thread_local! {
+    static FORCE_DETERMINISTIC_TIES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+pub(crate) struct DeterministicTieGuard(bool);
+
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+pub(crate) fn deterministic_tie_guard() -> DeterministicTieGuard {
+    let previous = FORCE_DETERMINISTIC_TIES.with(|value| value.replace(true));
+    DeterministicTieGuard(previous)
+}
+
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+impl Drop for DeterministicTieGuard {
+    fn drop(&mut self) {
+        FORCE_DETERMINISTIC_TIES.with(|value| value.set(self.0));
+    }
+}
+
 /// Picks uniformly among tied candidates.
 ///
 /// Equal scores carry no ranking evidence. Keeping the first candidate would
 /// encode slice order as a preference: with an idle pool every cold request of
 /// the same length has one cost, and all of them would land on the same worker.
 pub(crate) fn pick_tied(candidates: &[usize]) -> Option<usize> {
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    if FORCE_DETERMINISTIC_TIES.with(std::cell::Cell::get) {
+        return candidates.first().copied();
+    }
     match candidates {
         [] => None,
         [only] => Some(*only),
