@@ -8729,13 +8729,30 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .unwrap();
-            assert_eq!(fixture.worker.load(), 2, "{case}");
+            // 0005 keeps the ty behavior: a non-2xx stream releases its own
+            // reservation before the response is returned, so a retry does not
+            // see this worker as busy. Upstream holds it until the body ends.
+            let (want_load, want_sample) = if status.is_success() {
+                (
+                    2,
+                    crate::policies::LoadSample {
+                        active_prefill_tokens: 71,
+                        active_requests: 2,
+                    },
+                )
+            } else {
+                (
+                    1,
+                    crate::policies::LoadSample {
+                        active_prefill_tokens: 7,
+                        active_requests: 1,
+                    },
+                )
+            };
+            assert_eq!(fixture.worker.load(), want_load, "{case}");
             assert_eq!(
                 crate::policies::LoadProvider::sample(manager.as_ref(), &target),
-                crate::policies::LoadSample {
-                    active_prefill_tokens: 71,
-                    active_requests: 2
-                },
+                want_sample,
                 "{case}"
             );
             if fail_body {
@@ -8825,12 +8842,20 @@ mod tests {
         server.abort();
 
         completed.expect("health checker must execute more than ten cycles");
+        // 0005 keeps the ty behavior for the registry checker: every tenth cycle
+        // it clears worker load when no worker holds more than 2, to drop drift
+        // from the paths that still count by hand (transparent proxy, PD). The
+        // cost is that a near-idle fleet loses up to 2 in-flight counts, and
+        // their later release saturates at 0. Upstream removed this reset; the
+        // collection checker never had it.
+        let (want_after_checks, want_after_old_release) =
+            if registry_checker { (0, 0) } else { (1, 1) };
         assert_eq!(
-            load_after_checks, 1,
+            load_after_checks, want_after_checks,
             "health checks cannot erase active load"
         );
         assert_eq!(
-            load_after_old_release, 1,
+            load_after_old_release, want_after_old_release,
             "an older request cannot release a newer request's load"
         );
         assert_eq!(remaining.active_requests, 1);
