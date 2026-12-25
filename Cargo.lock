@@ -7375,6 +7375,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "smallvec",
+ "socket2 0.6.5",
  "strum 0.26.3",
  "tempfile",
  "thiserror 2.0.20",
@@ -7402,6 +7403,7 @@ dependencies = [
  "wasmtime",
  "wasmtime-wasi",
  "zmq",
+ "zstd",
 ]
 
 [[package]]

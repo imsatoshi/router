@@ -13,6 +13,10 @@ crate-type = ["cdylib", "rlib"]
 name = "vllm-router"
 path = "src/main.rs"
 
+[[bin]]
+name = "vllm-router-relay"
+path = "src/relay_main.rs"
+
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 axum = { version = "0.8.4", features = ["macros", "ws", "tracing"] }
@@ -81,6 +85,9 @@ rustls = { version = "0.23", default-features = false, features = [
     "std",
 ] }
 hf-hub = { version = "0.4.3", features = ["tokio"] }
+# lingjing 0018: body relay (both already in the lock file through other dependencies).
+zstd = { version = "0.13", default-features = false }
+socket2 = { version = "0.6", features = ["all"] }
 
 deadpool = { version = "0.12", features = ["managed", "rt_tokio_1"] }
 backoff = { version = "0.4", features = ["tokio"] }

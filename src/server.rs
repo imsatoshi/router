@@ -123,13 +123,13 @@ impl AppContext {
             Err(std::env::VarError::NotPresent) => None,
             Err(_) => return Err("invalid LINGJING_KV_AFFINITY_EPSILON".into()),
         };
-        let policy_registry = Arc::new(PolicyRegistry::new_with_bounded_affinity(
+        let policy_registry = PolicyRegistry::new_with_bounded_affinity(
             router_config.policy.clone(),
             router_config
                 .kv_aware_session_affinity_ttl_secs
                 .map(std::time::Duration::from_secs),
             epsilon,
-        ));
+        );
         let policy_registry = Arc::new(match router_config.session_affinity {
             crate::config::SessionAffinityMode::Hard if router_config.mode.is_pd_mode() => {
                 warn!("session affinity is not used by the P/D router yet");

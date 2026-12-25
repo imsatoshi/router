@@ -23,6 +23,9 @@ use crate::core::{
 };
 use crate::kv_index::discovery::inferred_lora_name;
 use crate::kv_index::observation::{KvRouteAttempt, UnavailableReason};
+use crate::lingjing_body_relay::client::{
+    Plan as RelayPlan, RelayFailure, RouterRelay, Sent as RelaySent,
+};
 use crate::metrics::RouterMetrics;
 use crate::otel_http::{self, ClientRequestOptions};
 use crate::policies::kv_aware_policy;
@@ -317,6 +320,7 @@ fn hold_request_load_with_output_frame(
 struct AdmissionRejected;
 
 struct TypedDispatch<'a> {
+    attempt: u32,
     headers: Option<&'a HeaderMap>,
     route: &'a str,
     worker_url: &'a str,
@@ -361,6 +365,8 @@ pub struct Router {
     _program_observation_handle: Option<Arc<tokio::task::JoinHandle<()>>>,
     program_targets_cache: Mutex<HashMap<String, ProgramTargetCacheEntry>>,
     program_token_estimator: Arc<MomentumTokenEstimator>,
+    /// Lingjing 0018 body relay, disabled unless explicitly configured.
+    body_relay: Option<Arc<RouterRelay>>,
 }
 
 #[derive(Debug, Clone)]
@@ -857,6 +863,10 @@ impl Router {
             _program_observation_handle: program_observation_handle,
             program_targets_cache: Mutex::new(HashMap::new()),
             program_token_estimator: Arc::new(MomentumTokenEstimator::default()),
+            body_relay: RouterRelay::from_env(
+                request_timeout,
+                ctx.router_config.intra_node_data_parallel_size,
+            ),
         })
     }
 
@@ -1579,7 +1589,7 @@ impl Router {
                     }
                 }
             }
-            Err((e, failure)) => {
+            Err(e) => {
                 error!(
                     worker_url = %health_url,
                     error = %e,
@@ -2455,6 +2465,7 @@ impl Router {
                     .send_typed_request(
                         typed_req,
                         TypedDispatch {
+                            attempt,
                             headers: retry_headers.as_ref().or(headers),
                             route,
                             worker_url: worker.url(),
@@ -2473,7 +2484,9 @@ impl Router {
                 // should count against the circuit breaker.
                 let status = response.status();
                 let was_available = worker.is_available();
-                worker.record_outcome(status.is_success() || status.is_client_error());
+                if response.extensions_mut().remove::<RelayFailure>().is_none() {
+                    worker.record_outcome(status.is_success() || status.is_client_error());
+                }
                 if was_available != worker.is_available() {
                     self.worker_registry.notify_worker_state_change();
                 }
@@ -2683,6 +2696,7 @@ impl Router {
         program_completion: Option<ProgramCompletion>,
     ) -> Response {
         let TypedDispatch {
+            attempt,
             headers,
             route,
             worker_url,
@@ -2741,6 +2755,72 @@ impl Router {
         let kv_attempt = load.kv_attempt();
         let strip_usage = request_body.is_some();
         let stream_end = StreamEnd::for_http_route(route);
+        // 0018 decides transport only after the normal replica selection. It is deliberately
+        // limited to the first ordinary typed Chat request so all other paths keep their bytes.
+        let mut request_headers = headers;
+        let fallback_headers: Option<HeaderMap>;
+        let mut relay_body: Option<bytes::Bytes> = None;
+        let mut relay_response: Option<(reqwest::Response, Instant)> = None;
+        if route == "/v1/chat/completions"
+            && attempt == 0
+            && request_body.is_none()
+            && completion.is_none()
+            && self.intra_node_data_parallel_size <= 1
+        {
+            if let Some(relay) = &self.body_relay {
+                match relay.plan(typed_req, worker_url).await {
+                    RelayPlan::Untouched => {}
+                    RelayPlan::Direct(body) => relay_body = Some(body),
+                    RelayPlan::Relay(plan) => match relay
+                        .send(
+                            *plan,
+                            request_headers,
+                            worker_url,
+                            route,
+                            is_stream,
+                            timeout,
+                        )
+                        .await
+                    {
+                        RelaySent::Engine {
+                            response,
+                            sent_at,
+                            forward,
+                        } => {
+                            forward.log("headers", response.status().as_u16(), None);
+                            relay_response = Some((*response, sent_at));
+                        }
+                        RelaySent::Fallback(body) => {
+                            relay_body = Some(body);
+                            if let Some(original) = request_headers {
+                                if let Some(request_id) = original
+                                    .get("x-request-id")
+                                    .and_then(|value| value.to_str().ok())
+                                {
+                                    if let Ok(request_id) =
+                                        HeaderValue::from_str(&format!("{request_id}-d"))
+                                    {
+                                        let mut updated = original.clone();
+                                        updated.insert("x-request-id", request_id);
+                                        fallback_headers = Some(updated);
+                                        request_headers = fallback_headers.as_ref();
+                                    }
+                                }
+                            }
+                        }
+                        RelaySent::Failed(message) => {
+                            let mut response =
+                                (StatusCode::INTERNAL_SERVER_ERROR, message).into_response();
+                            response
+                                .extensions_mut()
+                                .insert(crate::lingjing_forward::TransportFailure::DeliveryUnknown);
+                            response.extensions_mut().insert(RelayFailure);
+                            return response;
+                        }
+                    },
+                }
+            }
+        }
         let (mut request_builder, extracted_dp_rank, request_url) =
             if self.intra_node_data_parallel_size > 1 {
                 let (worker_url_prefix, dp_rank) = match dp_utils::extract_dp_rank(worker_url) {
@@ -2782,7 +2862,12 @@ impl Router {
             } else {
                 let request_url = format!("{}{}", worker_url, route);
                 (
-                    if let Some(body) = request_body.as_ref() {
+                    if let Some(body) = relay_body.take() {
+                        self.client
+                            .post(&request_url)
+                            .header(CONTENT_TYPE, "application/json")
+                            .body(body)
+                    } else if let Some(body) = request_body.as_ref() {
                         self.client.post(&request_url).json(body)
                     } else if let Some(completion) = completion {
                         completion.forward_request(&self.client, &request_url, headers, typed_req)
@@ -2797,7 +2882,7 @@ impl Router {
         // Copy all headers from original request if provided, skipping
         // Content-Type/Content-Length (.json() sets them) and trace headers
         // (propagate_trace_headers below injects fresh context).
-        if let Some(headers) = headers {
+        if let Some(headers) = request_headers {
             let forwarded = header_utils::sanitize_request_headers(headers);
             for (name, value) in &forwarded {
                 if *name != CONTENT_TYPE
@@ -2831,21 +2916,28 @@ impl Router {
         // stage split reports worker header wait and first SSE byte only.
         let stages_on = crate::backend::stages_enabled();
 
-        let t_send = Instant::now();
-        let res = match crate::lingjing_forward::send(otel_http::send_client_request(
-            request_builder,
-            headers,
-            ClientRequestOptions {
-                method: "POST",
-                url: &request_url,
-                route: Some(route),
-                request_phase: Some("inference"),
-            },
-        ))
-        .await
-        {
+        let relayed = relay_response.is_some();
+        let t_send = relay_response
+            .as_ref()
+            .map_or_else(Instant::now, |(_, sent_at)| *sent_at);
+        let result = if let Some((response, _sent_at)) = relay_response.take() {
+            Ok(response)
+        } else {
+            crate::lingjing_forward::send(otel_http::send_client_request(
+                request_builder,
+                request_headers,
+                ClientRequestOptions {
+                    method: "POST",
+                    url: &request_url,
+                    route: Some(route),
+                    request_phase: Some("inference"),
+                },
+            ))
+            .await
+        };
+        let res = match result {
             Ok(res) => res,
-            Err(e) => {
+            Err((e, failure)) => {
                 if let Some(attempt) = &kv_attempt {
                     observe_unavailable(
                         attempt,
@@ -2935,6 +3027,9 @@ impl Router {
                     response
                         .extensions_mut()
                         .insert(crate::lingjing_forward::TransportFailure::DeliveryUnknown);
+                    if relayed {
+                        response.extensions_mut().insert(RelayFailure);
+                    }
                     response
                 }
             };
@@ -6014,6 +6109,7 @@ mod tests {
             .send_typed_request(
                 &serde_json::json!({"model": "test", "messages": []}),
                 TypedDispatch {
+                    attempt: 0,
                     headers: Some(&headers),
                     route: "/v1/chat/completions",
                     worker_url: &worker_url,
@@ -7383,6 +7479,7 @@ mod tests {
             _program_observation_handle: None,
             program_targets_cache: Mutex::new(HashMap::new()),
             program_token_estimator: Arc::new(MomentumTokenEstimator::default()),
+            body_relay: None,
         }
     }
 
@@ -7421,6 +7518,7 @@ mod tests {
             _program_observation_handle: None,
             program_targets_cache: Mutex::new(HashMap::new()),
             program_token_estimator: Arc::new(MomentumTokenEstimator::default()),
+            body_relay: None,
         }
     }
 
@@ -8194,6 +8292,7 @@ mod tests {
             .send_typed_request(
                 &request,
                 TypedDispatch {
+                    attempt: 0,
                     headers: None,
                     route: "/v1/completions",
                     worker_url: worker.url(),
@@ -8379,6 +8478,7 @@ mod tests {
                 .send_typed_request(
                     &request,
                     TypedDispatch {
+                        attempt: 0,
                         headers: None,
                         route: "/v1/completions",
                         worker_url: fixture.worker.url(),
@@ -9122,6 +9222,7 @@ mod tests {
             _program_observation_handle: None,
             program_targets_cache: Mutex::new(HashMap::new()),
             program_token_estimator: Arc::new(MomentumTokenEstimator::default()),
+            body_relay: None,
         }
     }
 
@@ -10844,5 +10945,81 @@ mod tests {
             .unwrap_err();
 
         silent_server.abort();
+    }
+    // 0018 integration coverage. The client/server modules contain the detailed
+    // frame, marker, fallback, breaker and cancellation tests. These tests cover the
+    // router-side off/shadow byte contract and one real relay round trip.
+    #[tokio::test]
+    async fn body_relay_off_and_shadow_keep_serialized_bytes() {
+        use crate::lingjing_body_relay::client::{Config, Plan, RouterRelay};
+        use crate::lingjing_body_relay::Mode;
+        let body = serde_json::json!({"model":"m","messages":[{"role":"user","content":"relay"}]});
+        let expected = serde_json::to_vec(&body).unwrap();
+        for mode in [Mode::Off, Mode::Shadow] {
+            let relay = RouterRelay::new(
+                Config {
+                    mode,
+                    url: None,
+                    min_bytes: 0,
+                    max_bytes: 1 << 20,
+                },
+                Duration::from_secs(5),
+                crate::lingjing_body_relay::client::Breaker::default(),
+            )
+            .unwrap();
+            let plan = relay.plan(&body, "http://127.0.0.1:8000").await;
+            match plan {
+                Plan::Direct(bytes) => assert_eq!(bytes.as_ref(), expected.as_slice()),
+                Plan::Untouched => panic!("configured relay mode must serialize the body"),
+                Plan::Relay(_) => panic!("shadow/off must not send through a relay"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn body_relay_on_round_trip_preserves_engine_body() {
+        use crate::lingjing_body_relay::client::{Config, Plan, RouterRelay, Sent};
+        use crate::lingjing_body_relay::server::tests::{
+            fake_engine, start_relay, test_config, Act,
+        };
+        use crate::lingjing_body_relay::Mode;
+        static OK: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nx-lingjing-relay-origin: engine\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}";
+        let mut engine = fake_engine(Act::Reply(OK)).await;
+        let relay_server = start_relay(test_config(engine.addr.port())).await;
+        let relay = RouterRelay::new(
+            Config {
+                mode: Mode::On,
+                url: Some(relay_server.url.clone()),
+                min_bytes: 0,
+                max_bytes: 1 << 20,
+            },
+            Duration::from_secs(5),
+            crate::lingjing_body_relay::client::Breaker::default(),
+        )
+        .unwrap();
+        let body = serde_json::json!({"model":"m","messages":[{"role":"user","content":"relay ".repeat(2000)}]});
+        let worker_url = format!("http://{}", engine.addr);
+        let Plan::Relay(attempt) = relay.plan(&body, &worker_url).await else {
+            panic!("compressible body should use the relay")
+        };
+        let sent = relay
+            .send(
+                *attempt,
+                None,
+                &worker_url,
+                "/v1/chat/completions",
+                false,
+                None,
+            )
+            .await;
+        let Sent::Engine { response, .. } = sent else {
+            panic!("relay did not return the engine answer")
+        };
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.bytes().await.unwrap().as_ref(), b"{}");
+        let captured = engine.requests.recv().await.unwrap();
+        assert!(captured.body.len() > 1000);
+        relay_server.stop.unwrap().send(()).unwrap();
+        let _ = relay_server.done.await;
     }
 }

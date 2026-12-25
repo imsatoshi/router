@@ -562,6 +562,7 @@ pub fn start_prometheus(config: PrometheusConfig) {
         .upkeep_timeout(Duration::from_secs(5 * 60));
     let builder =
         route_outcome::set_token_buckets(set_program_scheduling_buckets(builder), TOKEN_BUCKETS);
+    let builder = crate::lingjing_body_relay::prometheus_buckets(builder);
     builder
         .set_buckets_for_metric(duration_matcher, &duration_bucket)
         .expect("failed to set duration bucket")
