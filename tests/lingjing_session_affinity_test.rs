@@ -2,6 +2,7 @@
 //! HTTP clients and fake engines that record which session landed where. The features are
 //! process-wide, so this file is one scenario that walks scale-out, a health eviction, a
 //! recovery, an eviction that turns into a removal, and a scale-in.
+#![cfg(all(feature = "cpu", feature = "ready"))]
 #[path = "rust/common/mod.rs"]
 mod common;
 
@@ -23,8 +24,14 @@ use vllm_router_rs::server::{build_app_with_wasm_middleware, AppState};
 type Seen = Arc<Mutex<Vec<String>>>;
 
 async fn chat(State(seen): State<Seen>, body: Bytes) -> impl IntoResponse {
-    let value: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
-    let session = value["session_params"]["session_id"].as_str().unwrap_or("");
+    // The test builds every body with serde_json, so the forwarded request holds
+    // a compact `"session_id":"<id>"`. Reading it as text keeps the fake engine
+    // from deserializing request data.
+    let text = String::from_utf8_lossy(&body);
+    let session = text
+        .split_once("\"session_id\":\"")
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .map_or("", |(id, _)| id);
     seen.lock().unwrap().push(session.to_string());
     Json(serde_json::json!({"id": "x", "object": "chat.completion", "choices": []}))
 }

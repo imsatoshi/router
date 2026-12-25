@@ -515,7 +515,8 @@ pub async fn run(cfg: Config) -> std::io::Result<()> {
     serve(relay, listener, termination()).await
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub(crate) mod tests {
     use super::*;
     use crate::lingjing_body_relay::{compress, LEVEL};

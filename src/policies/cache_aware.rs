@@ -232,6 +232,7 @@ impl CacheAwarePolicy {
     }
 
     #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     pub(crate) fn has_cache_hit(&self, workers: &[Arc<dyn Worker>], text: &str) -> bool {
         let healthy = get_healthy_worker_indices(workers);
         let Some(&first) = healthy.first() else {

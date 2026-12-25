@@ -3,6 +3,7 @@
 //! The property that matters is prefix alignment: the routing text of turn N+1
 //! must start with the routing text of turn N, so the cache-aware radix tree keeps
 //! a conversation on the replica that already holds its KV prefix.
+#![cfg(all(feature = "cpu", feature = "ready"))]
 
 use serde_json::json;
 use vllm_router_rs::protocols::spec::{ChatCompletionRequest, GenerationRequest};

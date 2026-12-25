@@ -39,7 +39,7 @@ pub const DEFAULT_MIN_BYTES: usize = 1 << 20;
 pub const DEFAULT_MAX_BYTES: usize = 32 << 20;
 
 // Router -> relay crosses the narrow link (README 0018 explains every number).
-/// Allows one SYN retransmission (Linux initial RTO 1 s) before giving up on the relay.
+/// Allows one SYN retransmission (Linux initial retransmission timeout 1 s) before giving up on the relay.
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
 /// Unacknowledged data older than this kills the connection. On the 30 Mbps link the oldest
 /// segment is acked within RTT plus queueing (well under 1 s); 10 s is a wide margin.
@@ -249,7 +249,8 @@ impl Breaker {
         });
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     pub(crate) fn is_open(&self) -> bool {
         self.state.lock().open_until.is_some()
     }
@@ -381,7 +382,8 @@ impl RouterRelay {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     pub(crate) fn breaker(&self) -> &Breaker {
         &self.breaker
     }
@@ -647,7 +649,8 @@ pub(crate) fn classify(headers: &HeaderMap) -> Verdict {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 

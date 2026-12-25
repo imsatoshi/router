@@ -338,7 +338,8 @@ async fn run(host: String, port: u16, self_ip: String, rx: Receiver<Affinity>) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 

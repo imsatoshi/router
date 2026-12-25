@@ -286,6 +286,7 @@ impl LoadState {
     }
 
     #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     pub(crate) fn force(&self, url: &str, saturated: bool) {
         let mut replicas = self.replicas.lock().unwrap_or_else(|e| e.into_inner());
         let replica = replicas.entry(url.to_string()).or_default();

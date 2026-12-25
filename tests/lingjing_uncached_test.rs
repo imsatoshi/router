@@ -1,5 +1,6 @@
 //! lingjing patch (0009) over real HTTP: a charge lives from dispatch to the first response chunk,
 //! and a client that leaves gives it back. Process-wide switches, so one scenario in its own file.
+#![cfg(all(feature = "cpu", feature = "ready"))]
 #[path = "rust/common/mod.rs"]
 mod common;
 

@@ -312,12 +312,14 @@ thread_local! {
 pub(crate) struct DeterministicTieGuard(bool);
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub(crate) fn deterministic_tie_guard() -> DeterministicTieGuard {
     let previous = FORCE_DETERMINISTIC_TIES.with(|value| value.replace(true));
     DeterministicTieGuard(previous)
 }
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 impl Drop for DeterministicTieGuard {
     fn drop(&mut self) {
         FORCE_DETERMINISTIC_TIES.with(|value| value.set(self.0));
